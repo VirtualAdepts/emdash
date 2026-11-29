@@ -37,6 +37,7 @@ import type {
 	TranslationSummary,
 } from "../lib/api";
 import { getPreviewUrl, getDraftStatus } from "../lib/api";
+import { measureMediaIdentity, type MeasuredMediaIdentity } from "../lib/media-utils.js";
 import { usePluginAdmins } from "../lib/plugin-context.js";
 import { contentUrl } from "../lib/url.js";
 import { cn, slugify } from "../lib/utils";
@@ -1429,6 +1430,10 @@ function ImageFieldRenderer({
 }: ImageFieldRendererProps) {
 	const { t } = useLingui();
 	const [pickerOpen, setPickerOpen] = React.useState(false);
+	const [measuring, setMeasuring] = React.useState(false);
+	const [selectionFailed, setSelectionFailed] = React.useState(false);
+	// Bumped on every select/remove so a slow measurement can't overwrite a newer choice
+	const latestSelection = React.useRef(0);
 	// Normalize value to get display URL (handles both object and legacy string)
 	// Prefer previewUrl for admin display, fall back to src, then derive from storageKey/id
 	const displayUrl =
@@ -1440,8 +1445,28 @@ function ImageFieldRenderer({
 					? `/_emdash/api/media/file/${typeof value.meta?.storageKey === "string" ? value.meta.storageKey : value.id}`
 					: undefined);
 
-	const handleSelect = (item: MediaItem) => {
+	const handleSelect = async (item: MediaItem) => {
 		const isLocalProvider = !item.provider || item.provider === "local";
+		const selection = ++latestSelection.current;
+		setSelectionFailed(false);
+		setMeasuring(isLocalProvider);
+
+		// Local media is pinned by what its endpoint serves right now, so consumers of
+		// the saved value can detect a changed or substituted file.
+		let identity: MeasuredMediaIdentity | undefined;
+		if (isLocalProvider) {
+			try {
+				identity = await measureMediaIdentity(item);
+			} catch {
+				if (selection === latestSelection.current) {
+					setMeasuring(false);
+					setSelectionFailed(true);
+				}
+				return;
+			}
+			if (selection !== latestSelection.current) return;
+			setMeasuring(false);
+		}
 
 		onChange({
 			id: item.id,
@@ -1452,11 +1477,16 @@ function ImageFieldRenderer({
 			alt: item.alt || "",
 			width: item.width,
 			height: item.height,
-			meta: isLocalProvider ? { ...item.meta, storageKey: item.storageKey } : item.meta,
+			meta: isLocalProvider
+				? { ...item.meta, storageKey: item.storageKey, ...identity }
+				: item.meta,
 		});
 	};
 
 	const handleRemove = () => {
+		latestSelection.current++;
+		setMeasuring(false);
+		setSelectionFailed(false);
 		onChange(null);
 	};
 
@@ -1503,6 +1533,16 @@ function ImageFieldRenderer({
 				title={t`Select ${label}`}
 			/>
 			{description && <p className="text-xs text-kumo-subtle mt-1">{description}</p>}
+			{measuring && (
+				<p role="status" className="text-xs text-kumo-subtle mt-1">
+					{t`Verifying image…`}
+				</p>
+			)}
+			{selectionFailed && (
+				<p role="alert" className="text-sm text-kumo-danger mt-1">
+					{t`Couldn't read the selected image, so it wasn't attached. Please try again.`}
+				</p>
+			)}
 			{required && !displayUrl && (
 				<p className="text-sm text-kumo-danger mt-1">{t`This field is required`}</p>
 			)}

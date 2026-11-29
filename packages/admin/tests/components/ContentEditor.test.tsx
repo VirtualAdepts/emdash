@@ -1,5 +1,5 @@
 import * as React from "react";
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
 import {
 	ContentEditor,
@@ -24,8 +24,21 @@ vi.mock("../../src/components/TaxonomySidebar", () => ({
 	TaxonomySidebar: () => <div data-testid="taxonomy-sidebar">Taxonomy</div>,
 }));
 
+const mediaPicker = vi.hoisted(() => ({ items: [] as unknown[] }));
+
 vi.mock("../../src/components/MediaPickerModal", () => ({
-	MediaPickerModal: () => null,
+	// When open, exposes one button that selects every queued item in order
+	MediaPickerModal: ({ open, onSelect }: any) =>
+		open ? (
+			<button
+				type="button"
+				onClick={() => {
+					for (const item of mediaPicker.items) onSelect(item);
+				}}
+			>
+				Pick test media
+			</button>
+		) : null,
 }));
 
 vi.mock("../../src/components/editor/DocumentOutline", () => ({
@@ -557,6 +570,189 @@ describe("ContentEditor", () => {
 			const item = makeItem();
 			const screen = await renderEditor({ isNew: false, item, collectionLabel: "Post" });
 			await expect.element(screen.getByText("Edit Post")).toBeInTheDocument();
+		});
+	});
+
+	describe("image field identity", () => {
+		// SHA-256("abc"), FIPS 180-2 test vector
+		const ABC_SHA256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+		const imageFields: Record<string, FieldDescriptor> = {
+			title: { kind: "string", label: "Title", required: true },
+			featured_image: { kind: "image", label: "Featured image" },
+		};
+
+		function localMedia(overrides: Record<string, unknown> = {}) {
+			return {
+				id: "media-1",
+				filename: "cover.png",
+				mimeType: "image/png",
+				url: "/_emdash/api/media/file/01ABC.png",
+				storageKey: "01ABC.png",
+				// Deliberately different from the measured length: the saved value must come from the bytes
+				size: 999,
+				width: 1200,
+				height: 630,
+				alt: "Cover",
+				createdAt: "2025-01-15T10:30:00Z",
+				...overrides,
+			};
+		}
+
+		function serve(
+			bytes: string,
+			headers: Record<string, string> = { "Content-Type": "image/png" },
+		) {
+			const fetchMock = vi
+				.fn()
+				.mockImplementation(async () => new Response(new TextEncoder().encode(bytes), { headers }));
+			vi.stubGlobal("fetch", fetchMock);
+			return fetchMock;
+		}
+
+		async function pickAndSave(onSave: ReturnType<typeof vi.fn>) {
+			const screen = await renderEditor({ isNew: true, onSave, fields: imageFields });
+			await screen.getByLabelText("Title").fill("Post with cover");
+			await screen.getByRole("button", { name: "Select image" }).click();
+			await screen.getByRole("button", { name: "Pick test media" }).click();
+			return screen;
+		}
+
+		afterEach(() => {
+			vi.unstubAllGlobals();
+			mediaPicker.items = [];
+		});
+
+		it("saves the measured sha256, contentType and byteSize in featured_image.meta", async () => {
+			const fetchMock = serve("abc");
+			mediaPicker.items = [localMedia()];
+			const onSave = vi.fn();
+
+			const screen = await pickAndSave(onSave);
+			await expect
+				.element(screen.getByRole("button", { name: "Remove image" }))
+				.toBeInTheDocument();
+			await screen.getByRole("button", { name: "Save" }).click();
+
+			expect(fetchMock).toHaveBeenCalledWith("/_emdash/api/media/file/01ABC.png");
+			expect(onSave).toHaveBeenCalledWith(
+				expect.objectContaining({
+					data: expect.objectContaining({
+						featured_image: expect.objectContaining({
+							id: "media-1",
+							provider: "local",
+							meta: {
+								storageKey: "01ABC.png",
+								sha256: ABC_SHA256,
+								contentType: "image/png",
+								byteSize: 3,
+							},
+						}),
+					}),
+				}),
+			);
+		});
+
+		it("does not attach the image, and says so, when its bytes cannot be read", async () => {
+			vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("missing", { status: 404 })));
+			mediaPicker.items = [localMedia()];
+			const onSave = vi.fn();
+
+			const screen = await pickAndSave(onSave);
+
+			await expect.element(screen.getByRole("alert")).toBeInTheDocument();
+			await expect
+				.element(screen.getByRole("button", { name: "Select image" }))
+				.toBeInTheDocument();
+			await screen.getByRole("button", { name: "Save" }).click();
+			expect(onSave).toHaveBeenCalledWith(
+				expect.objectContaining({
+					data: expect.not.objectContaining({ featured_image: expect.anything() }),
+				}),
+			);
+		});
+
+		it("keeps the most recent selection when an earlier one finishes measuring last", async () => {
+			let releaseFirst: (response: Response) => void = () => {};
+			const first = new Promise<Response>((resolve) => {
+				releaseFirst = resolve;
+			});
+			vi.stubGlobal(
+				"fetch",
+				vi.fn().mockImplementation((url: string) =>
+					url.endsWith("FIRST.png")
+						? first
+						: Promise.resolve(
+								new Response(new TextEncoder().encode("abc"), {
+									headers: { "Content-Type": "image/png" },
+								}),
+							),
+				),
+			);
+			mediaPicker.items = [
+				localMedia({
+					id: "first",
+					storageKey: "FIRST.png",
+					url: "/_emdash/api/media/file/FIRST.png",
+				}),
+				localMedia({
+					id: "second",
+					storageKey: "SECOND.png",
+					url: "/_emdash/api/media/file/SECOND.png",
+				}),
+			];
+			const onSave = vi.fn();
+
+			const screen = await pickAndSave(onSave);
+			await expect
+				.element(screen.getByRole("button", { name: "Remove image" }))
+				.toBeInTheDocument();
+			releaseFirst(
+				new Response(new TextEncoder().encode("different bytes"), {
+					headers: { "Content-Type": "image/png" },
+				}),
+			);
+			await new Promise((resolve) => setTimeout(resolve, 50));
+			await screen.getByRole("button", { name: "Save" }).click();
+
+			expect(onSave).toHaveBeenCalledWith(
+				expect.objectContaining({
+					data: expect.objectContaining({
+						featured_image: expect.objectContaining({
+							id: "second",
+							meta: expect.objectContaining({ storageKey: "SECOND.png", sha256: ABC_SHA256 }),
+						}),
+					}),
+				}),
+			);
+		});
+
+		it("leaves external-provider media untouched and does not fetch it", async () => {
+			const fetchMock = serve("abc");
+			mediaPicker.items = [
+				localMedia({
+					provider: "cloudflare-images",
+					storageKey: undefined,
+					url: "https://imagedelivery.net/abc/img/public",
+					meta: { variants: ["public"] },
+				}),
+			];
+			const onSave = vi.fn();
+
+			const screen = await pickAndSave(onSave);
+			await screen.getByRole("button", { name: "Save" }).click();
+
+			expect(fetchMock).not.toHaveBeenCalled();
+			expect(onSave).toHaveBeenCalledWith(
+				expect.objectContaining({
+					data: expect.objectContaining({
+						featured_image: expect.objectContaining({
+							provider: "cloudflare-images",
+							meta: { variants: ["public"] },
+						}),
+					}),
+				}),
+			);
 		});
 	});
 });
