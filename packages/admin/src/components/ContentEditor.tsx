@@ -229,6 +229,20 @@ export function ContentEditor({
 			[],
 	);
 
+	// Image fields still verifying a selection, by field name. Saving is held while any are
+	// pending: a quick Save would otherwise submit the previous image and drop the new choice.
+	const [pendingMedia, setPendingMedia] = React.useState<ReadonlySet<string>>(() => new Set());
+	const handleMediaPendingChange = React.useCallback((name: string, pending: boolean) => {
+		setPendingMedia((prev) => {
+			if (prev.has(name) === pending) return prev;
+			const next = new Set(prev);
+			if (pending) next.add(name);
+			else next.delete(name);
+			return next;
+		});
+	}, []);
+	const hasPendingMedia = pendingMedia.size > 0;
+
 	// Track portableText editor for document outline — use a ref to
 	// ensure only the first portableText field claims the slot even when
 	// multiple PT fields render in the same pass.
@@ -281,6 +295,13 @@ export function ContentEditor({
 	// Update form and last saved state when item changes (e.g., after save or restore)
 	// Stringify the data for comparison since objects are compared by reference
 	const itemDataString = React.useMemo(() => (item ? JSON.stringify(item.data) : ""), [item?.data]);
+	// Changes in the same render that `item` changes, i.e. before the effect below replaces
+	// the form state, so fields can cancel work started against the state being replaced.
+	const resetCounter = React.useRef(0);
+	const resetKey = React.useMemo(
+		() => ++resetCounter.current,
+		[item?.updatedAt, itemDataString, item?.slug, item?.status],
+	);
 	React.useEffect(() => {
 		if (item) {
 			setFormData(item.data);
@@ -355,8 +376,8 @@ export function ContentEditor({
 			return;
 		}
 
-		// Don't autosave if not dirty or already saving
-		if (!isDirty || isSaving || isAutosaving) {
+		// Don't autosave if not dirty, already saving, or an image selection is still verifying
+		if (!isDirty || isSaving || isAutosaving || hasPendingMedia) {
 			return;
 		}
 
@@ -385,11 +406,22 @@ export function ContentEditor({
 				clearTimeout(autosaveTimeoutRef.current);
 			}
 		};
-	}, [currentData, isNew, onAutosave, item?.id, isDirty, isSaving, isAutosaving, activeBylines]);
+	}, [
+		currentData,
+		isNew,
+		onAutosave,
+		item?.id,
+		isDirty,
+		isSaving,
+		isAutosaving,
+		hasPendingMedia,
+		activeBylines,
+	]);
 
 	// Cancel pending autosave on manual save
 	const handleSubmit = (e: React.FormEvent) => {
 		e.preventDefault();
+		if (hasPendingMedia) return;
 		// Cancel pending autosave
 		if (autosaveTimeoutRef.current) {
 			clearTimeout(autosaveTimeoutRef.current);
@@ -586,7 +618,12 @@ export function ContentEditor({
 							{hasPendingChanges ? t`Preview draft` : t`Preview`}
 						</Button>
 					)}
-					<SaveButton type="submit" isDirty={isDirty} isSaving={isSaving || false} />
+					<SaveButton
+						type="submit"
+						isDirty={isDirty}
+						isSaving={isSaving || false}
+						disabled={hasPendingMedia}
+					/>
 					{!isNew && (
 						<>
 							{supportsDrafts && hasPendingChanges && onDiscardDraft && (
@@ -681,6 +718,8 @@ export function ContentEditor({
 										field={field}
 										value={formData[name]}
 										onChange={handleFieldChange}
+										resetKey={resetKey}
+										onMediaPendingChange={handleMediaPendingChange}
 										onEditorReady={
 											field.kind === "portableText" && name === "content"
 												? setPortableTextEditor
@@ -1015,6 +1054,10 @@ interface FieldRendererProps {
 	field: FieldDescriptor;
 	value: unknown;
 	onChange: (name: string, value: unknown) => void;
+	/** Changes when the editor replaces its form state (restore, reset, save) */
+	resetKey?: number;
+	/** Reports whether an image field is still verifying a selection */
+	onMediaPendingChange?: (name: string, pending: boolean) => void;
 	/** Callback when a portableText editor is ready */
 	onEditorReady?: (editor: Editor) => void;
 	/** Minimal chrome - hides toolbar, fades labels, removes borders (distraction-free mode) */
@@ -1037,6 +1080,8 @@ function FieldRenderer({
 	field,
 	value,
 	onChange,
+	resetKey,
+	onMediaPendingChange,
 	onEditorReady,
 	minimal,
 	pluginBlocks,
@@ -1051,6 +1096,10 @@ function FieldRenderer({
 	const labelClass = minimal ? "text-kumo-subtle/50 text-xs font-normal" : undefined;
 
 	const handleChange = React.useCallback((v: unknown) => onChange(name, v), [onChange, name]);
+	const handleMediaPending = React.useCallback(
+		(pending: boolean) => onMediaPendingChange?.(name, pending),
+		[onMediaPendingChange, name],
+	);
 
 	// Check for plugin field widget override
 	if (field.widget) {
@@ -1267,6 +1316,8 @@ function FieldRenderer({
 					value={imageValue}
 					onChange={handleChange}
 					required={field.required}
+					onPendingChange={handleMediaPending}
+					resetKey={resetKey}
 				/>
 			);
 		}
@@ -1418,6 +1469,10 @@ interface ImageFieldRendererProps {
 	value: ImageFieldValue | string | undefined;
 	onChange: (value: ImageFieldValue | null) => void;
 	required?: boolean;
+	/** Reports whether a selection is still being verified, so the editor can hold saving */
+	onPendingChange?: (pending: boolean) => void;
+	/** When this changes the editor has replaced its form state, so pending work is dropped */
+	resetKey?: number;
 }
 
 function ImageFieldRenderer({
@@ -1427,13 +1482,34 @@ function ImageFieldRenderer({
 	value,
 	onChange,
 	required,
+	onPendingChange,
+	resetKey,
 }: ImageFieldRendererProps) {
 	const { t } = useLingui();
 	const [pickerOpen, setPickerOpen] = React.useState(false);
 	const [measuring, setMeasuring] = React.useState(false);
 	const [selectionFailed, setSelectionFailed] = React.useState(false);
-	// Bumped on every select/remove so a slow measurement can't overwrite a newer choice
+	// Bumped whenever pending work is cancelled or superseded, so a result that still
+	// arrives (e.g. from a fetch that ignored its abort) can't be applied
 	const latestSelection = React.useRef(0);
+	const measurement = React.useRef<AbortController | null>(null);
+
+	const cancelPending = React.useCallback(() => {
+		latestSelection.current++;
+		measurement.current?.abort();
+		measurement.current = null;
+		setMeasuring(false);
+		setSelectionFailed(false);
+	}, []);
+
+	// Drop pending work when the editor replaces its form state (restore, reset, save) and on unmount
+	React.useEffect(() => cancelPending, [resetKey, cancelPending]);
+
+	React.useEffect(() => {
+		onPendingChange?.(measuring);
+	}, [measuring, onPendingChange]);
+	React.useEffect(() => () => onPendingChange?.(false), [onPendingChange]);
+
 	// Normalize value to get display URL (handles both object and legacy string)
 	// Prefer previewUrl for admin display, fall back to src, then derive from storageKey/id
 	const displayUrl =
@@ -1447,24 +1523,32 @@ function ImageFieldRenderer({
 
 	const handleSelect = async (item: MediaItem) => {
 		const isLocalProvider = !item.provider || item.provider === "local";
-		const selection = ++latestSelection.current;
-		setSelectionFailed(false);
-		setMeasuring(isLocalProvider);
+		// Only files the CMS stores (they have a storageKey) are measured. An image added by
+		// URL has no stored file behind it and is left exactly as before.
+		const isMeasurable = isLocalProvider && !!item.storageKey;
+
+		cancelPending();
+		const selection = latestSelection.current;
 
 		// Local media is pinned by what its endpoint serves right now, so consumers of
 		// the saved value can detect a changed or substituted file.
 		let identity: MeasuredMediaIdentity | undefined;
-		if (isLocalProvider) {
+		if (isMeasurable) {
+			const controller = new AbortController();
+			measurement.current = controller;
+			setMeasuring(true);
 			try {
-				identity = await measureMediaIdentity(item);
+				identity = await measureMediaIdentity(item, { signal: controller.signal });
 			} catch {
 				if (selection === latestSelection.current) {
+					measurement.current = null;
 					setMeasuring(false);
 					setSelectionFailed(true);
 				}
 				return;
 			}
 			if (selection !== latestSelection.current) return;
+			measurement.current = null;
 			setMeasuring(false);
 		}
 
@@ -1484,9 +1568,7 @@ function ImageFieldRenderer({
 	};
 
 	const handleRemove = () => {
-		latestSelection.current++;
-		setMeasuring(false);
-		setSelectionFailed(false);
+		cancelPending();
 		onChange(null);
 	};
 
