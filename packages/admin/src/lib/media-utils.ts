@@ -115,6 +115,8 @@ export async function measureMediaIdentity(
 	try {
 		armStall();
 		const response = await fetch(item.url, { signal: controller.signal });
+		// The body gets its own stall window now that the headers have arrived
+		armStall();
 		if (!response.ok) throw new Error(`Could not read image (HTTP ${response.status})`);
 
 		const servedType = response.headers.get("Content-Type");
@@ -126,6 +128,8 @@ export async function measureMediaIdentity(
 		if (bytes.byteLength === 0) throw new Error("Image is empty");
 
 		const digest = await subtle.digest("SHA-256", bytes);
+		// WebCrypto can't be cancelled, so an abort during the digest is only seen here
+		controller.signal.throwIfAborted();
 		completed = true;
 		return {
 			sha256: Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join(""),

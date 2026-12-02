@@ -297,10 +297,12 @@ export function ContentEditor({
 	const itemDataString = React.useMemo(() => (item ? JSON.stringify(item.data) : ""), [item?.data]);
 	// Changes in the same render that `item` changes, i.e. before the effect below replaces
 	// the form state, so fields can cancel work started against the state being replaced.
+	// It includes the owner (`item.id`, `collection`) because the router can reuse this
+	// mounted editor for another item whose revision values happen to be equal.
 	const resetCounter = React.useRef(0);
 	const resetKey = React.useMemo(
 		() => ++resetCounter.current,
-		[item?.updatedAt, itemDataString, item?.slug, item?.status],
+		[item?.id, collection, item?.updatedAt, itemDataString, item?.slug, item?.status],
 	);
 	React.useEffect(() => {
 		if (item) {
@@ -325,7 +327,7 @@ export function ContentEditor({
 			);
 			pendingAutosaveStateRef.current = null;
 		}
-	}, [item?.updatedAt, itemDataString, item?.slug, item?.status]);
+	}, [item?.id, collection, item?.updatedAt, itemDataString, item?.slug, item?.status]);
 
 	const activeBylines = isNew ? (selectedBylines ?? []) : internalBylines;
 

@@ -134,6 +134,26 @@ describe("measureMediaIdentity", () => {
 			expect(seen.signal?.aborted).toBe(true);
 		});
 
+		it("does not return a result when aborted while the digest is still pending", async () => {
+			stubFetch(new Response(bytes("abc"), { headers: png }));
+			let finishDigest: (hash: ArrayBuffer) => void = () => {};
+			const digest = vi.fn(
+				() =>
+					new Promise<ArrayBuffer>((resolve) => {
+						finishDigest = resolve;
+					}),
+			);
+			vi.stubGlobal("crypto", { subtle: { digest } });
+			const controller = new AbortController();
+
+			const pending = measureMediaIdentity(item, { signal: controller.signal });
+			await vi.waitFor(() => expect(digest).toHaveBeenCalled());
+			controller.abort(new DOMException("superseded", "AbortError"));
+			finishDigest(new ArrayBuffer(32));
+
+			await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+		});
+
 		it("aborts the body read when the caller aborts mid-body", async () => {
 			const { seen } = stubStreamingFetch((c) => {
 				c.enqueue(bytes("ab"));
@@ -192,6 +212,40 @@ describe("measureMediaIdentity", () => {
 
 			await expect(measureMediaIdentity(item, { maxBytes: 12 })).rejects.toThrow(/too large/i);
 			expect(seen.signal?.aborted).toBe(true);
+		});
+
+		it("gives a body that starts after slow headers its own stall window", async () => {
+			// Headers arrive after 200ms and the first bytes 200ms after that: each gap is inside
+			// stallMs, but the total since the request started is not.
+			const fetchMock = vi.fn(
+				(_url: string, init?: RequestInit) =>
+					new Promise<Response>((resolve, reject) => {
+						init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), {
+							once: true,
+						});
+						setTimeout(() => {
+							const stream = new ReadableStream<Uint8Array>({
+								start(controller) {
+									init?.signal?.addEventListener(
+										"abort",
+										() => controller.error(init.signal?.reason),
+										{ once: true },
+									);
+									setTimeout(() => {
+										controller.enqueue(bytes("abc"));
+										controller.close();
+									}, 200);
+								},
+							});
+							resolve(new Response(stream, { headers: png }));
+						}, 200);
+					}),
+			);
+			vi.stubGlobal("fetch", fetchMock);
+
+			const identity = await measureMediaIdentity(item, { stallMs: 300 });
+
+			expect(identity).toEqual({ sha256: ABC_SHA256, contentType: "image/png", byteSize: 3 });
 		});
 
 		it("accepts a body exactly at the byte bound", async () => {

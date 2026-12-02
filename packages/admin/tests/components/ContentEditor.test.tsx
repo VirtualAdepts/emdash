@@ -931,7 +931,95 @@ describe("ContentEditor", () => {
 			});
 		});
 
+		describe("content owner", () => {
+			// Everything the editor watches (updatedAt, data, slug, status) is identical between the
+			// two owners, so only the owner identity can tell the switch apart.
+			it("drops a pending selection when only the item id changes (cached route switch)", async () => {
+				const { fetchMock, release } = gatedFetch("abc");
+				mediaPicker.items = [localMedia({ id: "pick", storageKey: "PICK.png" })];
+				const props = editorProps({
+					isNew: false,
+					item: itemWithCover("SHARED.png", { id: "item-A" }),
+				});
+				const screen = await render(<ContentEditor {...props} />);
+
+				await screen.getByRole("button", { name: "Change" }).click();
+				await screen.getByRole("button", { name: "Pick test media" }).click();
+				await expect.element(screen.getByRole("status")).toBeInTheDocument();
+
+				await screen.rerender(
+					<ContentEditor {...props} item={itemWithCover("SHARED.png", { id: "item-B" })} />,
+				);
+				await expect.element(screen.getByRole("status")).not.toBeInTheDocument();
+
+				release();
+				await new Promise((resolve) => setTimeout(resolve, 100));
+
+				expect(coverSrc()).toBe("/_emdash/api/media/file/SHARED.png");
+				expect(signalOf(fetchMock).aborted).toBe(true);
+			});
+
+			it("drops a pending selection when only the collection changes", async () => {
+				const { fetchMock, release } = gatedFetch("abc");
+				mediaPicker.items = [localMedia({ id: "pick", storageKey: "PICK.png" })];
+				const props = editorProps({ isNew: false, item: itemWithCover("SHARED.png") });
+				const screen = await render(<ContentEditor {...props} />);
+
+				await screen.getByRole("button", { name: "Change" }).click();
+				await screen.getByRole("button", { name: "Pick test media" }).click();
+				await expect.element(screen.getByRole("status")).toBeInTheDocument();
+
+				await screen.rerender(<ContentEditor {...props} collection="pages" />);
+				await expect.element(screen.getByRole("status")).not.toBeInTheDocument();
+
+				release();
+				await new Promise((resolve) => setTimeout(resolve, 100));
+
+				expect(coverSrc()).toBe("/_emdash/api/media/file/SHARED.png");
+				expect(signalOf(fetchMock).aborted).toBe(true);
+			});
+		});
+
 		describe("saving while verifying", () => {
+			it("ignores a direct form submit while an image is verifying", async () => {
+				const { release } = gatedFetch("abc");
+				mediaPicker.items = [localMedia()];
+				const onSave = vi.fn();
+
+				const screen = await pickAndSave(onSave);
+				await expect.element(screen.getByRole("status")).toBeInTheDocument();
+				document.querySelector("form")?.requestSubmit();
+				await new Promise((resolve) => setTimeout(resolve, 50));
+				expect(onSave).not.toHaveBeenCalled();
+
+				release();
+				await expect.element(screen.getByRole("button", { name: "Save" })).toBeEnabled();
+			});
+
+			it("holds autosave while an image is verifying", async () => {
+				const { release } = gatedFetch("abc");
+				mediaPicker.items = [localMedia({ id: "pick", storageKey: "PICK.png" })];
+				const onAutosave = vi.fn();
+				const screen = await render(
+					<ContentEditor
+						{...editorProps({ isNew: false, item: itemWithCover("A.png"), onAutosave })}
+					/>,
+				);
+
+				// Dirty the form so an autosave is due, then start a selection that stays pending
+				await screen.getByLabelText("Title").fill("Edited title");
+				await screen.getByRole("button", { name: "Change" }).click();
+				await screen.getByRole("button", { name: "Pick test media" }).click();
+				// With onAutosave set the editor has its own status region, so match ours by text
+				await expect.element(screen.getByText("Verifying image…")).toBeInTheDocument();
+
+				// Longer than the editor's 2s autosave delay
+				await new Promise((resolve) => setTimeout(resolve, 2500));
+				expect(onAutosave).not.toHaveBeenCalled();
+
+				release();
+			});
+
 			it("disables Save until the selection has been applied", async () => {
 				const { release } = gatedFetch("abc");
 				mediaPicker.items = [localMedia()];
