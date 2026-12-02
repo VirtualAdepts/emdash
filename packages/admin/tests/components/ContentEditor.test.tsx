@@ -689,7 +689,7 @@ describe("ContentEditor", () => {
 
 				expect(fetchMock).toHaveBeenCalledWith(
 					"/_emdash/api/media/file/01ABC.png",
-					expect.objectContaining({ signal: expect.any(AbortSignal) }),
+					expect.objectContaining({ signal: expect.any(AbortSignal), cache: "no-store" }),
 				);
 				expect(onSave).toHaveBeenCalledWith(
 					expect.objectContaining({
@@ -932,6 +932,26 @@ describe("ContentEditor", () => {
 		});
 
 		describe("content owner", () => {
+			it("keeps a pending selection when the same item is re-rendered with equal values", async () => {
+				const { fetchMock, release } = gatedFetch("abc");
+				mediaPicker.items = [localMedia({ id: "pick", storageKey: "PICK.png" })];
+				const props = editorProps({ isNew: false, item: itemWithCover("SHARED.png") });
+				const screen = await render(<ContentEditor {...props} />);
+
+				await screen.getByRole("button", { name: "Change" }).click();
+				await screen.getByRole("button", { name: "Pick test media" }).click();
+				await expect.element(screen.getByRole("status")).toBeInTheDocument();
+
+				// A refetch hands the editor a new object whose watched values are all equal
+				await screen.rerender(<ContentEditor {...props} item={itemWithCover("SHARED.png")} />);
+				await screen.rerender(<ContentEditor {...props} item={itemWithCover("SHARED.png")} />);
+				await expect.element(screen.getByRole("status")).toBeInTheDocument();
+				expect(signalOf(fetchMock).aborted).toBe(false);
+
+				release();
+				await expect.poll(coverSrc).toBe("/_emdash/api/media/file/PICK.png");
+			});
+
 			// Everything the editor watches (updatedAt, data, slug, status) is identical between the
 			// two owners, so only the owner identity can tell the switch apart.
 			it("drops a pending selection when only the item id changes (cached route switch)", async () => {

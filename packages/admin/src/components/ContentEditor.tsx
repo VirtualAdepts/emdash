@@ -299,11 +299,23 @@ export function ContentEditor({
 	// the form state, so fields can cancel work started against the state being replaced.
 	// It includes the owner (`item.id`, `collection`) because the router can reuse this
 	// mounted editor for another item whose revision values happen to be equal.
-	const resetCounter = React.useRef(0);
-	const resetKey = React.useMemo(
-		() => ++resetCounter.current,
-		[item?.id, collection, item?.updatedAt, itemDataString, item?.slug, item?.status],
-	);
+	// Derived by comparing against the previous render's values (state adjusted during render,
+	// not a memo or a mutation) so it changes exactly when a watched value does, and never
+	// because React re-ran or discarded a memo.
+	const resetDeps = [
+		item?.id,
+		collection,
+		item?.updatedAt,
+		itemDataString,
+		item?.slug,
+		item?.status,
+	];
+	const [seenResetDeps, setSeenResetDeps] = React.useState(resetDeps);
+	const [resetKey, setResetKey] = React.useState(0);
+	if (resetDeps.some((dep, i) => !Object.is(dep, seenResetDeps[i]))) {
+		setSeenResetDeps(resetDeps);
+		setResetKey((key) => key + 1);
+	}
 	React.useEffect(() => {
 		if (item) {
 			setFormData(item.data);

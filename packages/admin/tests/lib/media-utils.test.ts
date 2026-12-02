@@ -77,6 +77,17 @@ describe("measureMediaIdentity", () => {
 			expect(identity).toEqual({ sha256: ABC_SHA256, contentType: "image/png", byteSize: 3 });
 		});
 
+		it("bypasses the HTTP cache so the bytes measured are the ones served now", async () => {
+			const fetchMock = stubFetch(new Response(bytes("abc"), { headers: png }));
+
+			await measureMediaIdentity(item);
+
+			expect(fetchMock).toHaveBeenCalledWith(
+				item.url,
+				expect.objectContaining({ cache: "no-store" }),
+			);
+		});
+
 		it("normalises the served Content-Type to a lowercase media type without parameters", async () => {
 			stubFetch(
 				new Response(bytes("abc"), { headers: { "Content-Type": "IMAGE/PNG; charset=binary" } }),

@@ -114,7 +114,8 @@ export async function measureMediaIdentity(
 	let completed = false;
 	try {
 		armStall();
-		const response = await fetch(item.url, { signal: controller.signal });
+		// no-store: measure what the server serves now, never a copy the HTTP cache kept
+		const response = await fetch(item.url, { signal: controller.signal, cache: "no-store" });
 		// The body gets its own stall window now that the headers have arrived
 		armStall();
 		if (!response.ok) throw new Error(`Could not read image (HTTP ${response.status})`);
