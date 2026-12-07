@@ -46,6 +46,45 @@ async function isCollectionAllowed(ctx: PluginContext, collection: string): Prom
 	return allowed.includes(collection.toLowerCase());
 }
 
+/**
+ * Every sync record, most recently synced first.
+ *
+ * `status` and `lastSyncedAt` are not indexes of the `publications` collection,
+ * so storage cannot filter or order by them. That happens here instead.
+ *
+ * In-process storage returns at most 100 records a page and follows `cursor`.
+ * The Cloudflare sandbox bridge returns at most 1000 and ignores `cursor`, so
+ * stop as soon as a page adds nothing new.
+ */
+async function listSyncRecords(
+	ctx: PluginContext,
+): Promise<Array<{ id: string; data: SyndicationRecord }>> {
+	const records = new Map<string, SyndicationRecord>();
+	let cursor: string | undefined;
+
+	for (;;) {
+		const page = await ctx.storage.publications!.query({ limit: 1000, cursor });
+		const sizeBefore = records.size;
+		for (const item of page.items) records.set(item.id, item.data as SyndicationRecord);
+		if (!page.hasMore || !page.cursor || records.size === sizeBefore) break;
+		cursor = page.cursor;
+	}
+
+	return Array.from(records, ([id, data]) => ({ id, data })).toSorted((a, b) =>
+		b.data.lastSyncedAt.localeCompare(a.data.lastSyncedAt),
+	);
+}
+
+async function countByStatus(ctx: PluginContext) {
+	const counts = { synced: 0, errors: 0, pending: 0 };
+	for (const { data } of await listSyncRecords(ctx)) {
+		if (data.status === "synced") counts.synced++;
+		else if (data.status === "error") counts.errors++;
+		else if (data.status === "pending") counts.pending++;
+	}
+	return counts;
+}
+
 async function syndicateContent(
 	ctx: PluginContext,
 	collection: string,
@@ -53,7 +92,7 @@ async function syndicateContent(
 	content: Record<string, unknown>,
 ): Promise<void> {
 	const storageKey = `${collection}:${contentId}`;
-	const existing = (await ctx.storage.records!.get(storageKey)) as SyndicationRecord | null;
+	const existing = (await ctx.storage.publications!.get(storageKey)) as SyndicationRecord | null;
 
 	if (existing && existing.status === "synced") {
 		const syncOnUpdate = (await ctx.kv.get<boolean>("settings:syncOnUpdate")) ?? true;
@@ -117,7 +156,7 @@ async function syndicateContent(
 			doc,
 		);
 
-		await ctx.storage.records!.put(storageKey, {
+		await ctx.storage.publications!.put(storageKey, {
 			collection: existing.collection,
 			contentId: existing.contentId,
 			atUri: result.uri,
@@ -174,7 +213,7 @@ async function syndicateContent(
 			}
 		}
 
-		await ctx.storage.records!.put(storageKey, {
+		await ctx.storage.publications!.put(storageKey, {
 			collection,
 			contentId,
 			atUri: result.uri,
@@ -199,6 +238,7 @@ export default definePlugin({
 		},
 
 		"content:afterSave": {
+			errorPolicy: "continue",
 			handler: async (
 				event: { content: Record<string, unknown>; collection: string; isNew: boolean },
 				ctx: PluginContext,
@@ -216,7 +256,7 @@ export default definePlugin({
 					ctx.log.error(`Failed to syndicate ${collection}/${contentId}`, error);
 
 					const storageKey = `${collection}:${contentId}`;
-					const existing = await ctx.storage.records!.get(storageKey);
+					const existing = await ctx.storage.publications!.get(storageKey);
 					const record = (existing as SyndicationRecord | null) || {
 						collection,
 						contentId,
@@ -225,7 +265,7 @@ export default definePlugin({
 						publishedAt: new Date().toISOString(),
 					};
 
-					await ctx.storage.records!.put(storageKey, {
+					await ctx.storage.publications!.put(storageKey, {
 						...record,
 						status: "error",
 						lastSyncedAt: new Date().toISOString(),
@@ -243,7 +283,9 @@ export default definePlugin({
 				if (!deleteOnUnpublish) return;
 
 				const storageKey = `${collection}:${id}`;
-				const existing = (await ctx.storage.records!.get(storageKey)) as SyndicationRecord | null;
+				const existing = (await ctx.storage.publications!.get(
+					storageKey,
+				)) as SyndicationRecord | null;
 				if (!existing || !existing.atUri) return;
 
 				try {
@@ -256,7 +298,7 @@ export default definePlugin({
 						await deleteRecord(ctx, pdsHost, accessJwt, did, "app.bsky.feed.post", postRkey);
 					}
 
-					await ctx.storage.records!.delete(storageKey);
+					await ctx.storage.publications!.delete(storageKey);
 					ctx.log.info(`Deleted AT Protocol records for ${collection}/${id}`);
 				} catch (error) {
 					ctx.log.error(`Failed to delete AT Protocol records for ${collection}/${id}`, error);
@@ -272,7 +314,7 @@ export default definePlugin({
 			if (!pageContent) return null;
 
 			const storageKey = `${pageContent.collection}:${pageContent.id}`;
-			const record = (await ctx.storage.records!.get(storageKey)) as SyndicationRecord | null;
+			const record = (await ctx.storage.publications!.get(storageKey)) as SyndicationRecord | null;
 
 			if (!record || !record.atUri || record.status !== "synced") return null;
 
@@ -292,15 +334,6 @@ export default definePlugin({
 					const handle = await ctx.kv.get<string>("settings:handle");
 					const did = await ctx.kv.get<string>("state:did");
 					const pubUri = await ctx.kv.get<string>("state:publicationUri");
-					const synced = await ctx.storage.records!.count({
-						status: "synced",
-					});
-					const errors = await ctx.storage.records!.count({
-						status: "error",
-					});
-					const pending = await ctx.storage.records!.count({
-						status: "pending",
-					});
 
 					return {
 						configured: !!handle,
@@ -308,7 +341,7 @@ export default definePlugin({
 						handle: handle || null,
 						did: did || null,
 						publicationUri: pubUri || null,
-						stats: { synced, errors, pending },
+						stats: await countByStatus(ctx),
 					};
 				} catch (error) {
 					ctx.log.error("Failed to get status", error);
@@ -399,15 +432,9 @@ export default definePlugin({
 		"recent-syncs": {
 			handler: async (_routeCtx: unknown, ctx: PluginContext) => {
 				try {
-					const result = await ctx.storage.records!.query({
-						orderBy: { lastSyncedAt: "desc" },
-						limit: 20,
-					});
+					const records = await listSyncRecords(ctx);
 					return {
-						items: result.items.map((item: { id: string; data: unknown }) => ({
-							id: item.id,
-							...(item.data as SyndicationRecord),
-						})),
+						items: records.slice(0, 20).map(({ id, data }) => ({ id, ...data })),
 					};
 				} catch (error) {
 					ctx.log.error("Failed to get recent syncs", error);
@@ -462,8 +489,7 @@ async function buildSyncWidget(ctx: PluginContext) {
 	try {
 		const handle = await ctx.kv.get<string>("settings:handle");
 		const did = await ctx.kv.get<string>("state:did");
-		const synced = await ctx.storage.records!.count({ status: "synced" });
-		const errors = await ctx.storage.records!.count({ status: "error" });
+		const { synced, errors } = await countByStatus(ctx);
 
 		if (!handle) {
 			return {
@@ -571,14 +597,8 @@ async function buildStatusPage(ctx: PluginContext) {
 		});
 
 		if (did) {
-			const result = await ctx.storage.records!.query({
-				orderBy: { lastSyncedAt: "desc" },
-				limit: 10,
-			});
-			const items = result.items.map((item: { id: string; data: unknown }) => ({
-				id: item.id,
-				...(item.data as SyndicationRecord),
-			}));
+			const records = await listSyncRecords(ctx);
+			const items = records.slice(0, 10).map(({ id, data }) => ({ id, ...data }));
 
 			if (items.length > 0) {
 				blocks.push(
