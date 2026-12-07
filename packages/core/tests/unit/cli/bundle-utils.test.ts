@@ -25,6 +25,8 @@ import {
 } from "../../../src/cli/commands/bundle-utils.js";
 import type { ResolvedPlugin } from "../../../src/plugins/types.js";
 
+const LINE_BREAK_RE = /\r?\n/;
+
 function mockPlugin(overrides: Partial<ResolvedPlugin> = {}): ResolvedPlugin {
 	return {
 		id: "test-plugin",
@@ -137,6 +139,18 @@ describe("createTarball", () => {
 		await rm(tempDir, { recursive: true, force: true });
 	});
 
+	// System tar is run from tempDir with relative names: GNU tar reads the
+	// colon in a Windows drive path ("C:\...") as a remote host name.
+	function listTarball(): string[] {
+		const listing = execSync("tar tzf out.tar.gz", { cwd: tempDir, encoding: "utf-8" });
+		// bsdtar on Windows ends lines with CRLF
+		return listing.trim().split(LINE_BREAK_RE);
+	}
+
+	function extractTarball(): void {
+		execSync("tar xzf out.tar.gz -C extract", { cwd: tempDir });
+	}
+
 	it("produces a tarball that system tar can list", async () => {
 		const srcDir = join(tempDir, "src");
 		await mkdir(srcDir);
@@ -146,8 +160,7 @@ describe("createTarball", () => {
 		const out = join(tempDir, "out.tar.gz");
 		await createTarball(srcDir, out);
 
-		const listing = execSync(`tar tzf "${out}"`, { encoding: "utf-8" });
-		const files = listing.trim().split("\n").toSorted();
+		const files = listTarball().toSorted();
 		expect(files).toContain("manifest.json");
 		expect(files).toContain("backend.js");
 	});
@@ -163,7 +176,7 @@ describe("createTarball", () => {
 
 		const extractDir = join(tempDir, "extract");
 		await mkdir(extractDir);
-		execSync(`tar xzf "${out}" -C "${extractDir}"`);
+		extractTarball();
 
 		expect(await readFile(join(extractDir, "manifest.json"), "utf-8")).toBe(content);
 	});
@@ -177,8 +190,7 @@ describe("createTarball", () => {
 		const out = join(tempDir, "out.tar.gz");
 		await createTarball(srcDir, out);
 
-		const listing = execSync(`tar tzf "${out}"`, { encoding: "utf-8" });
-		expect(listing).toContain("screenshots/shot1.png");
+		expect(listTarball()).toContain("screenshots/shot1.png");
 	});
 
 	it("handles binary content without corruption", async () => {
@@ -193,7 +205,7 @@ describe("createTarball", () => {
 
 		const extractDir = join(tempDir, "extract");
 		await mkdir(extractDir);
-		execSync(`tar xzf "${out}" -C "${extractDir}"`);
+		extractTarball();
 
 		const extracted = await readFile(join(extractDir, "icon.png"));
 		expect(extracted.equals(binary)).toBe(true);
