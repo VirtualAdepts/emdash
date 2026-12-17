@@ -1,8 +1,8 @@
 {
 	"name": "@emdash-cms/plugin-marketplace-test",
 	"private": true,
-	"version": "0.1.2",
-	"description": "Test plugin for end-to-end marketplace publishing and audit workflow testing",
+	"version": "0.2.1",
+	"description": "Maximal sandboxed plugin fixture for registry, consent, runtime, and admin testing",
 	"type": "module",
 	"main": "dist/index.mjs",
 	"exports": {
@@ -10,14 +10,15 @@
 			"import": "./dist/index.mjs",
 			"types": "./dist/index.d.mts"
 		},
-		"./sandbox": "./dist/sandbox-entry.mjs"
+		"./sandbox": "./dist/plugin.mjs"
 	},
 	"files": [
-		"dist"
+		"dist",
+		"emdash-plugin.jsonc"
 	],
 	"scripts": {
-		"build": "tsdown src/index.ts src/sandbox-entry.ts --format esm --dts --clean",
-		"dev": "tsdown src/index.ts src/sandbox-entry.ts --format esm --dts --watch",
+		"build": "node node_modules/@emdash-cms/plugin-cli/dist/index.mjs build",
+		"dev": "emdash-plugin dev",
 		"typecheck": "tsgo --noEmit"
 	},
 	"keywords": [
@@ -25,14 +26,16 @@
 		"cms",
 		"plugin",
 		"test",
-		"marketplace"
+		"registry"
 	],
 	"author": "Matt Kane",
 	"license": "MIT",
 	"dependencies": {
-		"emdash": "workspace:*"
+		"emdash": "workspace:*",
+		"zod": "catalog:"
 	},
 	"devDependencies": {
+		"@emdash-cms/plugin-cli": "workspace:*",
 		"tsdown": "catalog:",
 		"typescript": "catalog:"
 	},

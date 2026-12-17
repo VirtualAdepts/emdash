@@ -14,7 +14,8 @@ import * as React from "react";
 
 import type { UserDetail as UserDetailType, UpdateUserInput } from "../../lib/api";
 import { useStableCallback } from "../../lib/hooks";
-import { cn } from "../../lib/utils";
+import { cn, formatDate, isolate } from "../../lib/utils.js";
+import { UserAvatar } from "../UserAvatar.js";
 import { useRolesConfig } from "./useRolesConfig.js";
 
 export interface UserDetailProps {
@@ -26,6 +27,8 @@ export interface UserDetailProps {
 	recoverySent?: boolean;
 	recoveryError?: string | null;
 	currentUserId?: string;
+	/** The external auth provider overwrites names, so the name field is read-only. */
+	providerManagedName?: boolean;
 	onClose: () => void;
 	onSave: (data: UpdateUserInput) => void;
 	onDisable: () => void;
@@ -45,13 +48,14 @@ export function UserDetail({
 	recoverySent,
 	recoveryError,
 	currentUserId,
+	providerManagedName,
 	onClose,
 	onSave,
 	onDisable,
 	onEnable,
 	onSendRecovery,
 }: UserDetailProps) {
-	const { t } = useLingui();
+	const { t, i18n } = useLingui();
 	const { roles, roleLabels, getRoleLabel } = useRolesConfig();
 	const [name, setName] = React.useState(user?.name ?? "");
 	const [email, setEmail] = React.useState(user?.email ?? "");
@@ -99,13 +103,13 @@ export function UserDetail({
 			<Dialog.Portal>
 				<Dialog.Backdrop
 					className={cn(
-						"fixed inset-0 z-40 bg-black/50 transition-opacity duration-200",
+						"fixed inset-0 bg-black/50 transition-opacity duration-200",
 						"data-starting-style:opacity-0 data-ending-style:opacity-0",
 					)}
 				/>
 				<Dialog.Popup
 					className={cn(
-						"fixed top-0 end-0 z-50 flex h-full w-full max-w-md flex-col bg-kumo-base shadow-xl outline-none",
+						"fixed top-0 end-0 flex h-full w-full max-w-md flex-col bg-kumo-base shadow-xl outline-none",
 						"transform transition-transform duration-200 ease-out",
 						"data-starting-style:ltr:translate-x-full data-starting-style:rtl:-translate-x-full",
 						"data-ending-style:ltr:translate-x-full data-ending-style:rtl:-translate-x-full",
@@ -132,25 +136,25 @@ export function UserDetail({
 							<form id="user-edit-form" onSubmit={handleSubmit} className="space-y-6">
 								{/* Avatar + editable fields */}
 								<div className="flex items-start gap-4">
-									{user.avatarUrl ? (
-										<img
-											src={user.avatarUrl}
-											alt=""
-											className="h-16 w-16 shrink-0 rounded-full object-cover"
-										/>
-									) : (
-										<div className="h-16 w-16 shrink-0 rounded-full bg-kumo-tint flex items-center justify-center text-2xl font-medium">
-											{(name || email)?.[0]?.toUpperCase() ?? "?"}
-										</div>
-									)}
+									<UserAvatar user={{ id: user.id, name, avatarUrl: user.avatarUrl }} size={64} />
 									<div className="flex-1 min-w-0 space-y-3">
+										{providerManagedName ? (
+											<Input
+												label={t`Name`}
+												value={name}
+												readOnly
+												description={t`Managed by your identity provider. Change the name there.`}
+											/>
+										) : (
+											<Input
+												label={t`Name`}
+												value={name}
+												onChange={(e) => setName(e.target.value)}
+												placeholder={t`Enter name`}
+											/>
+										)}
 										<Input
-											label={t`Name`}
-											value={name}
-											onChange={(e) => setName(e.target.value)}
-											placeholder={t`Enter name`}
-										/>
-										<Input
+											dir="ltr"
 											label={t`Email`}
 											type="email"
 											value={email}
@@ -201,7 +205,7 @@ export function UserDetail({
 												{t`Disabled`}
 											</span>
 										) : (
-											<span className="inline-flex items-center gap-1 text-sm text-green-600 dark:text-green-400">
+											<span className="inline-flex items-center gap-1 text-sm text-kumo-success">
 												<CheckCircle className="h-3.5 w-3.5" aria-hidden="true" />
 												{t`Active`}
 											</span>
@@ -212,23 +216,29 @@ export function UserDetail({
 								{/* Info cards */}
 								<div className="grid gap-4">
 									{/* Timestamps */}
-									<div className="rounded-lg border p-4">
+									<div className="rounded-lg border bg-kumo-base p-4">
 										<h4 className="text-sm font-medium text-kumo-subtle mb-3">{t`Account Info`}</h4>
 										<div className="space-y-2 text-sm">
 											<div className="flex justify-between">
 												<span className="text-kumo-subtle">{t`Created`}</span>
-												<span>{new Date(user.createdAt).toLocaleDateString()}</span>
+												<span>
+													<bdi>{formatDate(user.createdAt, i18n.locale)}</bdi>
+												</span>
 											</div>
 											<div className="flex justify-between">
 												<span className="text-kumo-subtle">{t`Last updated`}</span>
-												<span>{new Date(user.updatedAt).toLocaleDateString()}</span>
+												<span>
+													<bdi>{formatDate(user.updatedAt, i18n.locale)}</bdi>
+												</span>
 											</div>
 											<div className="flex justify-between">
 												<span className="text-kumo-subtle">{t`Last login`}</span>
 												<span>
-													{user.lastLogin
-														? new Date(user.lastLogin).toLocaleDateString()
-														: t`Never`}
+													{user.lastLogin ? (
+														<bdi>{formatDate(user.lastLogin, i18n.locale)}</bdi>
+													) : (
+														t`Never`
+													)}
 												</span>
 											</div>
 											<div className="flex justify-between">
@@ -239,7 +249,7 @@ export function UserDetail({
 									</div>
 
 									{/* Passkeys */}
-									<div className="rounded-lg border p-4">
+									<div className="rounded-lg border bg-kumo-base p-4">
 										<h4 className="text-sm font-medium text-kumo-subtle mb-3 flex items-center gap-2">
 											<Key className="h-4 w-4" aria-hidden="true" />
 											{t`Passkeys (${user.credentials.length})`}
@@ -257,9 +267,9 @@ export function UserDetail({
 															</div>
 														</div>
 														<div className="text-end text-kumo-subtle">
-															<div>{t`Created ${new Date(cred.createdAt).toLocaleDateString()}`}</div>
+															<div>{t`Created ${isolate(formatDate(cred.createdAt, i18n.locale))}`}</div>
 															<div className="text-xs">
-																{t`Last used ${new Date(cred.lastUsedAt).toLocaleDateString()}`}
+																{t`Last used ${isolate(formatDate(cred.lastUsedAt, i18n.locale))}`}
 															</div>
 														</div>
 													</div>
@@ -270,7 +280,7 @@ export function UserDetail({
 
 									{/* OAuth accounts */}
 									{user.oauthAccounts.length > 0 && (
-										<div className="rounded-lg border p-4">
+										<div className="rounded-lg border bg-kumo-base p-4">
 											<h4 className="text-sm font-medium text-kumo-subtle mb-3 flex items-center gap-2">
 												<ArrowSquareOut className="h-4 w-4" aria-hidden="true" />
 												{t`Linked Accounts (${user.oauthAccounts.length})`}
@@ -283,7 +293,7 @@ export function UserDetail({
 													>
 														<span className="capitalize">{account.provider}</span>
 														<span className="text-kumo-subtle">
-															{t`Connected ${new Date(account.createdAt).toLocaleDateString()}`}
+															{t`Connected ${isolate(formatDate(account.createdAt, i18n.locale))}`}
 														</span>
 													</div>
 												))}
@@ -332,7 +342,7 @@ export function UserDetail({
 										{isSendingRecovery ? t`Sending...` : t`Send Recovery Link`}
 									</Button>
 									{recoverySent && (
-										<p className="text-xs text-green-600 dark:text-green-400 text-center">
+										<p className="text-xs text-kumo-success text-center">
 											{t`Recovery link sent to ${user.email}`}
 										</p>
 									)}
@@ -365,7 +375,7 @@ function UserDetailSkeleton() {
 
 			{/* Cards skeleton */}
 			{Array.from({ length: 2 }, (_, i) => (
-				<div key={i} className="rounded-lg border p-4 space-y-3">
+				<div key={i} className="rounded-lg border bg-kumo-base p-4 space-y-3">
 					<div className="h-4 w-24 bg-kumo-tint rounded" />
 					<div className="space-y-2">
 						<div className="h-4 w-full bg-kumo-tint rounded" />

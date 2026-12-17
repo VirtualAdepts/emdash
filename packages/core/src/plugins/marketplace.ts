@@ -8,13 +8,17 @@
 
 import { createGzipDecoder, unpackTar } from "modern-tar";
 
-import { pluginManifestSchema } from "./manifest-schema.js";
+import { configuredOrigin, hostFetch } from "../egress/host-fetch.js";
+import { tryPath, upstreamPath, type ApiPath } from "../utils/api-path.js";
+import { BodyTooLargeError, readBodyWithLimit } from "../utils/read-limited.js";
+import { pluginManifestSchema, reconcileManifestAccess } from "./manifest-schema.js";
 import type { PluginManifest } from "./types.js";
 
 // ── Module-level regex patterns ───────────────────────────────────
 
 const TRAILING_SLASHES = /\/+$/;
 const LEADING_DOT_SLASH = /^\.\//;
+const LEADING_PACKAGE = /^package\//;
 
 // ── Types ──────────────────────────────────────────────────────────
 
@@ -193,11 +197,106 @@ export class MarketplaceError extends Error {
 	}
 }
 
+/**
+ * A marketplace API path for an ID, or a not-found error when the ID cannot be a path
+ * segment, which is how the marketplace answers for an ID it does not have.
+ */
+function marketplacePath(build: () => ApiPath): string {
+	const path = tryPath(build);
+	if (path === undefined)
+		throw new MarketplaceError("Marketplace item not found", 404, "NOT_FOUND");
+	return path;
+}
+
 export class MarketplaceUnavailableError extends MarketplaceError {
 	constructor(cause?: unknown) {
 		super("Plugin marketplace is unavailable", undefined, "MARKETPLACE_UNAVAILABLE");
 		if (cause) this.cause = cause;
 	}
+}
+
+const MAX_REDIRECTS = 5;
+
+/**
+ * Fetches a marketplace URL, following redirects only while they stay on
+ * that URL's origin. Throws a `MarketplaceError` coded
+ * `${codePrefix}_REDIRECT_UNTRUSTED` or `${codePrefix}_TOO_MANY_REDIRECTS`.
+ * `init` is sent with every hop.
+ */
+export async function fetchWithinOrigin(
+	url: string,
+	label: string,
+	codePrefix: string,
+	init?: RequestInit,
+): Promise<Response> {
+	const origin = new URL(url).origin;
+	const policy = configuredOrigin(origin);
+	let currentUrl = url;
+	let response = await hostFetch(currentUrl, policy, {
+		...init,
+		redirect: "manual",
+		timeoutMs: null,
+	});
+
+	for (let i = 0; i < MAX_REDIRECTS; i++) {
+		if (response.status < 300 || response.status >= 400) break;
+
+		const location = response.headers.get("location");
+		if (!location) break;
+
+		const target = new URL(location, currentUrl);
+		if (target.origin !== origin) {
+			throw new MarketplaceError(
+				`${label} redirected to untrusted host: ${target.origin}`,
+				response.status,
+				`${codePrefix}_REDIRECT_UNTRUSTED`,
+			);
+		}
+		currentUrl = target.href;
+		response = await hostFetch(currentUrl, policy, {
+			...init,
+			redirect: "manual",
+			timeoutMs: null,
+		});
+	}
+
+	if (response.status >= 300 && response.status < 400) {
+		throw new MarketplaceError(
+			`${label} exceeded maximum redirects (${MAX_REDIRECTS})`,
+			response.status,
+			`${codePrefix}_TOO_MANY_REDIRECTS`,
+		);
+	}
+	return response;
+}
+
+/**
+ * Image types the marketplace image proxies relay. SVG is excluded because it
+ * is a document format that can carry scripts, not a plain raster image.
+ */
+const PROXIED_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp"]);
+
+/**
+ * Builds the response that relays a marketplace image to the browser, or
+ * returns `null` when the marketplace did not answer with an allowed image.
+ */
+export async function proxiedImageResponse(upstream: Response): Promise<Response | null> {
+	const rawType = upstream.headers.get("Content-Type") ?? "";
+	const contentType = rawType.split(";", 1)[0].trim().toLowerCase();
+	if (!upstream.ok || !PROXIED_IMAGE_TYPES.has(contentType)) {
+		await upstream.body?.cancel();
+		return null;
+	}
+
+	return new Response(upstream.body, {
+		headers: {
+			"Content-Type": contentType,
+			"Cache-Control": "private, no-store",
+			"X-Content-Type-Options": "nosniff",
+			"Content-Disposition": "attachment",
+			"Content-Security-Policy": "default-src 'none'; sandbox",
+		},
+	});
 }
 
 // ── Implementation ─────────────────────────────────────────────────
@@ -228,53 +327,22 @@ class MarketplaceClientImpl implements MarketplaceClient {
 	}
 
 	async getPlugin(id: string): Promise<MarketplacePluginDetail> {
-		const url = `${this.baseUrl}/api/v1/plugins/${encodeURIComponent(id)}`;
+		const url = `${this.baseUrl}${marketplacePath(() => upstreamPath`/api/v1/plugins/${id}`)}`;
 		return this.fetchJson<MarketplacePluginDetail>(url);
 	}
 
 	async getVersions(id: string): Promise<MarketplaceVersionSummary[]> {
-		const url = `${this.baseUrl}/api/v1/plugins/${encodeURIComponent(id)}/versions`;
+		const url = `${this.baseUrl}${marketplacePath(() => upstreamPath`/api/v1/plugins/${id}/versions`)}`;
 		const data = await this.fetchJson<{ items: MarketplaceVersionSummary[] }>(url);
 		return data.items;
 	}
 
 	async downloadBundle(id: string, version: string): Promise<PluginBundle> {
-		const bundleUrl = `${this.baseUrl}/api/v1/plugins/${encodeURIComponent(id)}/versions/${encodeURIComponent(version)}/bundle`;
+		const bundleUrl = `${this.baseUrl}${marketplacePath(() => upstreamPath`/api/v1/plugins/${id}/versions/${version}/bundle`)}`;
 
-		const marketplaceOrigin = new URL(this.baseUrl).origin;
-		const MAX_REDIRECTS = 5;
 		let response: Response;
 		try {
-			let currentUrl = bundleUrl;
-			response = await fetch(currentUrl, { redirect: "manual" });
-
-			// Follow redirects manually, validating each target stays on the marketplace host
-			for (let i = 0; i < MAX_REDIRECTS; i++) {
-				if (response.status < 300 || response.status >= 400) break;
-
-				const location = response.headers.get("location");
-				if (!location) break;
-
-				const target = new URL(location, currentUrl);
-				if (target.origin !== marketplaceOrigin) {
-					throw new MarketplaceError(
-						`Bundle download redirected to untrusted host: ${target.origin}`,
-						response.status,
-						"BUNDLE_REDIRECT_UNTRUSTED",
-					);
-				}
-				currentUrl = target.href;
-				response = await fetch(currentUrl, { redirect: "manual" });
-			}
-
-			// If still a redirect after MAX_REDIRECTS, fail explicitly
-			if (response.status >= 300 && response.status < 400) {
-				throw new MarketplaceError(
-					`Bundle download exceeded maximum redirects (${MAX_REDIRECTS})`,
-					response.status,
-					"BUNDLE_TOO_MANY_REDIRECTS",
-				);
-			}
+			response = await fetchWithinOrigin(bundleUrl, "Bundle download", "BUNDLE");
 		} catch (err) {
 			if (err instanceof MarketplaceError) throw err;
 			throw new MarketplaceUnavailableError(err);
@@ -288,7 +356,17 @@ class MarketplaceClientImpl implements MarketplaceClient {
 			);
 		}
 
-		const tarballBytes = new Uint8Array(await response.arrayBuffer());
+		let tarballBytes: Uint8Array;
+		try {
+			tarballBytes = await readBodyWithLimit(response, MAX_BUNDLE_DOWNLOAD_BYTES);
+		} catch (err) {
+			if (!(err instanceof BodyTooLargeError)) throw err;
+			throw new MarketplaceError(
+				`Bundle download exceeds limit (${MAX_BUNDLE_DOWNLOAD_BYTES} bytes)`,
+				undefined,
+				"INVALID_BUNDLE",
+			);
+		}
 		try {
 			return await extractBundle(tarballBytes);
 		} catch (err) {
@@ -304,13 +382,14 @@ class MarketplaceClientImpl implements MarketplaceClient {
 	async reportInstall(id: string, version: string): Promise<void> {
 		// Generate a stable site hash from the site origin (best-effort, non-identifying)
 		const siteHash = await generateSiteHash(this.siteOrigin);
-		const url = `${this.baseUrl}/api/v1/plugins/${encodeURIComponent(id)}/installs`;
-
 		try {
-			await fetch(url, {
+			const url = `${this.baseUrl}${marketplacePath(() => upstreamPath`/api/v1/plugins/${id}/installs`)}`;
+			await hostFetch(url, configuredOrigin(this.baseUrl), {
 				method: "POST",
 				headers: { "Content-Type": "application/json" },
 				body: JSON.stringify({ siteHash, version }),
+				// workerd rejects `redirect: "error"`, which the catch below would swallow.
+				redirect: "manual",
 			});
 		} catch {
 			// Fire-and-forget — never throw
@@ -334,17 +413,18 @@ class MarketplaceClientImpl implements MarketplaceClient {
 	}
 
 	async getTheme(id: string): Promise<MarketplaceThemeDetail> {
-		const url = `${this.baseUrl}/api/v1/themes/${encodeURIComponent(id)}`;
+		const url = `${this.baseUrl}${marketplacePath(() => upstreamPath`/api/v1/themes/${id}`)}`;
 		return this.fetchJson<MarketplaceThemeDetail>(url);
 	}
 
 	private async fetchJson<T>(url: string): Promise<T> {
 		let response: Response;
 		try {
-			response = await fetch(url, {
+			response = await fetchWithinOrigin(url, "Marketplace request", "MARKETPLACE", {
 				headers: { Accept: "application/json" },
 			});
 		} catch (err) {
+			if (err instanceof MarketplaceError) throw err;
 			throw new MarketplaceUnavailableError(err);
 		}
 
@@ -376,7 +456,27 @@ class MarketplaceClientImpl implements MarketplaceClient {
  *
  * We use a minimal tar parser since we only need to read a few small files.
  */
-async function extractBundle(tarballBytes: Uint8Array): Promise<PluginBundle> {
+/**
+ * Exported so the experimental registry install handler can reuse the
+ * same parse / validate / hash primitive. Despite the file name, this
+ * function predates the marketplace-vs-registry split and is generic
+ * over plugin bundle tarballs regardless of distribution channel.
+ */
+// Aligns with RFC 0001 §"Bundle size limits" (256 KiB decompressed,
+// 20 files). Matches `MAX_BUNDLE_SIZE` in @emdash-cms/plugin-cli. We
+// don't import that constant to keep this runtime module independent
+// of the authoring CLI; the two values must stay in sync.
+//
+// Tar adds per-file headers (~512 bytes each) plus directory entries,
+// so the entry count cap is set comfortably above RFC's 20-file limit.
+// Going over either is a strong signal the bundle isn't a legitimate
+// sandboxed plugin.
+const MAX_DECOMPRESSED_BUNDLE_BYTES = 256 * 1024;
+/** Gzip can slightly enlarge incompressible input, so allow headroom over the decompressed cap. */
+const MAX_BUNDLE_DOWNLOAD_BYTES = 2 * MAX_DECOMPRESSED_BUNDLE_BYTES;
+const MAX_BUNDLE_TAR_ENTRIES = 32;
+
+export async function extractBundle(tarballBytes: Uint8Array): Promise<PluginBundle> {
 	// Decompress fully into memory first, then parse the tar.
 	// Passing a pipeThrough() stream directly to unpackTar causes a backpressure
 	// deadlock in workerd: the tar decoder's body-stream pull() needs more
@@ -389,9 +489,42 @@ async function extractBundle(tarballBytes: Uint8Array): Promise<PluginBundle> {
 		},
 	}).pipeThrough(createGzipDecoder());
 
-	// Collect decompressed bytes fully before parsing
-	const decompressedBuf = await new Response(decompressedStream).arrayBuffer();
-	const decompressedBytes = new Uint8Array(decompressedBuf);
+	// Collect decompressed bytes with a hard cap. A gzip-bomb -- a small
+	// tarball that decompresses to gigabytes -- otherwise exhausts
+	// worker / Node memory before we know to reject it. The cap matches
+	// RFC 0001's publish-time bundle size limit (MAX_DECOMPRESSED_BUNDLE_BYTES);
+	// anything past that isn't a legitimate sandboxed plugin.
+	const reader = decompressedStream.getReader();
+	const chunks: Uint8Array[] = [];
+	let total = 0;
+	while (true) {
+		const { done, value } = await reader.read();
+		if (done) break;
+		if (!value) continue;
+		total += value.byteLength;
+		if (total > MAX_DECOMPRESSED_BUNDLE_BYTES) {
+			try {
+				await reader.cancel();
+			} catch {
+				// nothing to do
+			}
+			throw new MarketplaceError(
+				`Bundle decompressed size exceeds limit (${MAX_DECOMPRESSED_BUNDLE_BYTES} bytes)`,
+				undefined,
+				"INVALID_BUNDLE",
+			);
+		}
+		chunks.push(value);
+	}
+	const decompressedBytes = new Uint8Array(total);
+	{
+		let offset = 0;
+		for (const chunk of chunks) {
+			decompressedBytes.set(chunk, offset);
+			offset += chunk.byteLength;
+		}
+	}
+
 	const decompressed = new ReadableStream<Uint8Array>({
 		start(controller) {
 			controller.enqueue(decompressedBytes);
@@ -400,13 +533,33 @@ async function extractBundle(tarballBytes: Uint8Array): Promise<PluginBundle> {
 	});
 
 	const entries = await unpackTar(decompressed);
+	if (entries.length > MAX_BUNDLE_TAR_ENTRIES) {
+		throw new MarketplaceError(
+			`Bundle has too many tar entries (${entries.length} > ${MAX_BUNDLE_TAR_ENTRIES})`,
+			undefined,
+			"INVALID_BUNDLE",
+		);
+	}
 
 	const decoder = new TextDecoder();
 	const files = new Map<string, string>();
+	const seenPaths = new Set<string>();
 	for (const entry of entries) {
 		if (entry.data && entry.header.type === "file") {
 			// Strip leading ./ prefix that tar tools commonly add
 			const name = entry.header.name.replace(LEADING_DOT_SLASH, "");
+			// Other bundle readers strip a leading `package/` (the npm pack
+			// layout), so `package/backend.js` would be read as `backend.js`
+			// there and a different file would be loaded here.
+			const normalizedName = name.replace(LEADING_PACKAGE, "");
+			if (seenPaths.has(normalizedName)) {
+				throw new MarketplaceError(
+					`Invalid bundle: duplicate or ambiguous path ${normalizedName}`,
+					undefined,
+					"INVALID_BUNDLE",
+				);
+			}
+			seenPaths.add(normalizedName);
 			files.set(name, decoder.decode(entry.data));
 		}
 	}
@@ -436,10 +589,7 @@ async function extractBundle(tarballBytes: Uint8Array): Promise<PluginBundle> {
 				"INVALID_BUNDLE",
 			);
 		}
-		// Elements are validated as unknown[] by Zod; cast to PluginManifest
-		// for the Element[] type (Block Kit validation happens at render time).
-		// eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion -- Zod types elements as unknown[]; Element type validated at render time
-		manifest = result.data as unknown as PluginManifest;
+		manifest = reconcileManifestAccess(result.data);
 	} catch (err) {
 		if (err instanceof MarketplaceError) throw err;
 		throw new MarketplaceError(
@@ -450,7 +600,7 @@ async function extractBundle(tarballBytes: Uint8Array): Promise<PluginBundle> {
 	}
 
 	// Compute SHA-256 checksum of the tarball for verification
-	// eslint-disable-next-line typescript-eslint(no-unsafe-type-assertion) -- Uint8Array is a valid BufferSource at runtime; TS lib mismatch
+	// eslint-disable-next-line typescript/no-unsafe-type-assertion -- Uint8Array is a valid BufferSource at runtime; TS lib mismatch
 	const hashBuffer = await crypto.subtle.digest("SHA-256", tarballBytes as unknown as BufferSource);
 	const hashArray = new Uint8Array(hashBuffer);
 	const checksum = Array.from(hashArray, (b) => b.toString(16).padStart(2, "0")).join("");

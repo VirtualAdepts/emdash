@@ -5,12 +5,16 @@
  * interactions to the plugin's admin route and renders the returned blocks.
  */
 
+import { Loader, useKumoToastManager } from "@cloudflare/kumo";
 import { BlockRenderer } from "@emdash-cms/blocks";
 import type { Block, BlockInteraction, BlockResponse } from "@emdash-cms/blocks";
-import { CircleNotch, WarningCircle } from "@phosphor-icons/react";
-import { useCallback, useEffect, useState } from "react";
+import { useLingui } from "@lingui/react/macro";
+import { WarningCircle } from "@phosphor-icons/react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
-import { apiFetch, API_BASE } from "../lib/api/client.js";
+import { apiPath } from "../api-path.js";
+import { apiFetch, API_BASE_PATH } from "../lib/api/client.js";
+import { resolvePluginLinkTarget } from "../lib/plugin-links.js";
 
 interface SandboxedPluginPageProps {
 	pluginId: string;
@@ -18,49 +22,89 @@ interface SandboxedPluginPageProps {
 }
 
 export function SandboxedPluginPage({ pluginId, page }: SandboxedPluginPageProps) {
+	const { t } = useLingui();
 	const [blocks, setBlocks] = useState<Block[]>([]);
 	const [loading, setLoading] = useState(true);
+	const [pending, setPending] = useState(false);
 	const [error, setError] = useState<string | null>(null);
-	const [toast, setToast] = useState<BlockResponse["toast"] | null>(null);
+	const toastManager = useKumoToastManager();
+	const toastManagerRef = useRef(toastManager);
+	const toastId = useRef<string | null>(null);
+
+	// Kumo returns new manager wrappers on each render; requests must not depend on their identity.
+	useEffect(() => {
+		toastManagerRef.current = toastManager;
+	});
+
+	const clearToast = useCallback(() => {
+		if (toastId.current) toastManagerRef.current.close(toastId.current);
+		toastId.current = null;
+	}, []);
+	const requestGeneration = useRef(0);
 
 	// Send an interaction to the plugin admin route
 	const sendInteraction = useCallback(
-		async (interaction: BlockInteraction) => {
+		async (interaction: BlockInteraction, showLoading = false) => {
+			const generation = ++requestGeneration.current;
+			clearToast();
+			if (showLoading) {
+				setLoading(true);
+				setError(null);
+			} else {
+				setPending(true);
+			}
 			try {
-				const response = await apiFetch(`${API_BASE}/plugins/${pluginId}/admin`, {
+				const requestInteraction =
+					interaction.type === "page_load" ? interaction : { ...interaction, page };
+				const response = await apiFetch(apiPath`${API_BASE_PATH}/plugins/${pluginId}/admin`, {
 					method: "POST",
 					headers: { "Content-Type": "application/json" },
-					body: JSON.stringify(interaction),
+					body: JSON.stringify(requestInteraction),
 				});
+				if (generation !== requestGeneration.current) return;
 
 				if (!response.ok) {
 					const text = await response.text();
-					setError(`Plugin responded with ${response.status}: ${text}`);
+					if (generation !== requestGeneration.current) return;
+					setError(t`Plugin responded with ${response.status}: ${text}`);
 					return;
 				}
 
 				const body = (await response.json()) as { data: BlockResponse };
+				if (generation !== requestGeneration.current) return;
 				const data = body.data;
 				setBlocks(data.blocks);
 				setError(null);
 
 				if (data.toast) {
-					setToast(data.toast);
-					setTimeout(setToast, 4000, null);
+					toastId.current = toastManagerRef.current.add({
+						title: data.toast.message,
+						variant: data.toast.type,
+						timeout: 0,
+					});
 				}
 			} catch (err) {
-				setError(err instanceof Error ? err.message : "Failed to communicate with plugin");
+				if (generation === requestGeneration.current) {
+					setError(err instanceof Error ? err.message : t`Failed to communicate with plugin`);
+				}
+			} finally {
+				if (generation === requestGeneration.current) {
+					if (showLoading) setLoading(false);
+					setPending(false);
+				}
 			}
 		},
-		[pluginId],
+		[page, pluginId, t, clearToast],
 	);
 
 	// Initial page load
 	useEffect(() => {
-		setLoading(true);
-		setError(null);
-		void sendInteraction({ type: "page_load", page }).finally(() => setLoading(false));
-	}, [sendInteraction, page]);
+		void sendInteraction({ type: "page_load", page }, true);
+		return () => {
+			requestGeneration.current++;
+			clearToast();
+		};
+	}, [sendInteraction, page, clearToast]);
 
 	// Handle block actions
 	const handleAction = useCallback(
@@ -73,7 +117,7 @@ export function SandboxedPluginPage({ pluginId, page }: SandboxedPluginPageProps
 	if (loading) {
 		return (
 			<div className="flex items-center justify-center py-16">
-				<CircleNotch className="h-6 w-6 animate-spin text-kumo-subtle" />
+				<Loader aria-label={t`Loading...`} className="text-kumo-subtle" />
 			</div>
 		);
 	}
@@ -84,7 +128,7 @@ export function SandboxedPluginPage({ pluginId, page }: SandboxedPluginPageProps
 				<div className="flex items-start gap-3">
 					<WarningCircle className="h-5 w-5 shrink-0 text-kumo-danger" />
 					<div>
-						<h3 className="font-semibold text-kumo-danger">Plugin Error</h3>
+						<h3 className="font-semibold text-kumo-danger">{t`Plugin Error`}</h3>
 						<p className="mt-1 text-sm text-kumo-subtle">{error}</p>
 					</div>
 				</div>
@@ -94,22 +138,27 @@ export function SandboxedPluginPage({ pluginId, page }: SandboxedPluginPageProps
 
 	return (
 		<div className="relative">
-			{/* Toast notification */}
-			{toast && (
+			<div
+				aria-busy={pending || undefined}
+				className={pending ? "opacity-60 transition-opacity" : "transition-opacity"}
+			>
+				<BlockRenderer
+					blocks={blocks}
+					onAction={handleAction}
+					resolveLinkTarget={(target) => resolvePluginLinkTarget(pluginId, target)}
+				/>
+			</div>
+			{pending && (
 				<div
-					className={`fixed end-4 top-4 z-50 rounded-lg border px-4 py-3 text-sm shadow-lg ${
-						toast.type === "success"
-							? "border-green-200 bg-green-50 text-green-800"
-							: toast.type === "error"
-								? "border-red-200 bg-red-50 text-red-800"
-								: "border-blue-200 bg-blue-50 text-blue-800"
-					}`}
+					aria-hidden="true"
+					className="pointer-events-none absolute inset-0 flex items-center justify-center"
 				>
-					{toast.message}
+					<Loader aria-label={t`Updating...`} className="text-kumo-subtle" />
 				</div>
 			)}
-
-			<BlockRenderer blocks={blocks} onAction={handleAction} />
+			<span role="status" className="sr-only">
+				{pending ? t`Updating...` : ""}
+			</span>
 		</div>
 	);
 }

@@ -5,14 +5,19 @@
  */
 
 // Base client and shared types
+export { apiPath, pathSegments, withQuery, type ApiPath } from "../../api-path.js";
 export {
 	API_BASE,
-	apiFetch,
+	ApiResponseError,
+	publicApiFetch as apiFetch,
+	isListConflict,
+	isTerminalRequestError,
 	parseApiResponse,
 	throwResponseError,
 	type FindManyResult,
 	type AdminManifest,
 	fetchManifest,
+	fetchAuthMode,
 } from "./client.js";
 
 // Content CRUD and revisions
@@ -25,11 +30,16 @@ export {
 	type TrashedContentItem,
 	type PreviewUrlResponse,
 	type Revision,
+	type RevisionAuthor,
+	type RevisionListItem,
 	type RevisionListResponse,
 	type TranslationSummary,
 	type TranslationsResponse,
 	getDraftStatus,
 	fetchContentList,
+	fetchContentAuthors,
+	type ContentAuthor,
+	type ContentDateField,
 	fetchContent,
 	fetchTranslations,
 	createContent,
@@ -47,6 +57,7 @@ export {
 	discardDraft,
 	compareRevisions,
 	fetchRevisions,
+	fetchRevisionEditors,
 	fetchRevision,
 	restoreRevision,
 } from "./content.js";
@@ -54,11 +65,34 @@ export {
 // Media
 export {
 	type MediaItem,
+	type LocalMediaItem,
+	type MediaFolder,
+	type MediaFolderListResult,
+	type MediaUpdateInput,
+	type MediaUploadOptions,
+	type MediaUsageCoverageStatus,
+	type MediaUsageCoverage,
+	type MediaUsageOccurrenceDetail,
+	type MediaUsageSourceDetail,
+	type MediaUsageEntryDetail,
+	type MediaUsageSiteSettingDetail,
+	type MediaUsageDetailsResponse,
 	type MediaProviderCapabilities,
 	type MediaProviderInfo,
 	type MediaProviderItem,
+	type UploadMediaOptions,
+	MEDIA_SEARCH_MAX_LENGTH,
 	fetchMediaList,
+	fetchMediaItem,
+	fetchMediaUsageDetails,
+	MediaUsageAccessDeniedError,
+	fetchMediaFolders,
+	fetchMediaFolder,
+	createMediaFolder,
+	renameMediaFolder,
+	deleteMediaFolder,
 	uploadMedia,
+	replaceMediaImage,
 	deleteMedia,
 	updateMedia,
 	fetchMediaProviders,
@@ -77,6 +111,7 @@ export {
 	type UpdateCollectionInput,
 	type CreateFieldInput,
 	type UpdateFieldInput,
+	type BlockType,
 	type OrphanedTable,
 	fetchCollections,
 	fetchCollection,
@@ -88,21 +123,44 @@ export {
 	updateField,
 	deleteField,
 	reorderFields,
+	reorderCollections,
 	fetchOrphanedTables,
 	registerOrphanedTable,
+	fetchBlockTypes,
 } from "./schema.js";
 
 // Plugins
 export {
 	type PluginInfo,
+	type SettingField,
 	fetchPlugins,
 	fetchPlugin,
+	fetchPluginSettings,
+	updatePluginSettings,
 	enablePlugin,
 	disablePlugin,
+	setPluginMcpEnabled,
 } from "./plugins.js";
 
 // Settings
-export { type SiteSettings, fetchSettings, updateSettings } from "./settings.js";
+export type {
+	SiteSettings,
+	SiteSettingsUpdate,
+	SiteDomain,
+	CacheInvalidateRequest,
+	CacheInvalidateResult,
+	CacheRouteLayerStatus,
+	CacheObjectLayerStatus,
+} from "./settings.js";
+export {
+	fetchSettings,
+	updateSettings,
+	fetchSiteDomain,
+	changeSiteDomain,
+	createSignInHandover,
+	notifyUsersOfDomain,
+	invalidateCache,
+} from "./settings.js";
 
 // Users, passkeys, allowed domains
 export {
@@ -140,24 +198,47 @@ export {
 export {
 	type BylineSummary,
 	type BylineInput,
+	type BylineTranslationInput,
 	type BylineCreditInput,
+	type BylineCustomFieldValue,
 	fetchBylines,
 	fetchByline,
 	createByline,
 	updateByline,
 	deleteByline,
+	fetchBylineTranslations,
+	createBylineTranslation,
 } from "./bylines.js";
+
+// Byline custom-field schema (Discussion #1174)
+export {
+	type BylineFieldType,
+	type BylineFieldValidation,
+	type BylineFieldDefinition,
+	type BylineFieldUsage,
+	type CreateBylineFieldInput,
+	type UpdateBylineFieldInput,
+	listBylineFields,
+	getBylineFieldUsage,
+	createBylineField,
+	updateBylineField,
+	deleteBylineField,
+	reorderBylineFields,
+} from "./byline-fields.js";
 
 // Menus
 export {
 	type Menu,
 	type MenuItem,
 	type MenuWithItems,
+	type MenuTranslation,
+	type MenuTranslationsResponse,
 	type CreateMenuInput,
 	type UpdateMenuInput,
 	type CreateMenuItemInput,
 	type UpdateMenuItemInput,
 	type ReorderMenuItemsInput,
+	type LocaleOptions as MenuLocaleOptions,
 	fetchMenus,
 	fetchMenu,
 	createMenu,
@@ -167,6 +248,8 @@ export {
 	updateMenuItem,
 	deleteMenuItem,
 	reorderMenuItems,
+	fetchMenuTranslations,
+	createMenuTranslation,
 } from "./menus.js";
 
 // Widget areas
@@ -207,6 +290,8 @@ export {
 export {
 	type TaxonomyTerm,
 	type TaxonomyDef,
+	type TermTranslation,
+	type TermTranslationsResponse,
 	type CreateTaxonomyInput,
 	type CreateTermInput,
 	type UpdateTermInput,
@@ -217,6 +302,8 @@ export {
 	createTerm,
 	updateTerm,
 	deleteTerm,
+	fetchTermTranslations,
+	createTermTranslation,
 } from "./taxonomies.js";
 
 // WordPress import
@@ -237,6 +324,7 @@ export {
 	type ImportResult,
 	type MediaImportResult,
 	type MediaImportProgress,
+	type WpImportProgress,
 	type RewriteUrlsResult,
 	type SourceCapabilities,
 	type SourceAuth,
@@ -248,6 +336,7 @@ export {
 	prepareWxrImport,
 	executeWxrImport,
 	importWxrMedia,
+	importWxrMediaBatched,
 	probeImportUrl,
 	rewriteContentUrls,
 	analyzeWpPluginSite,
@@ -353,3 +442,50 @@ export {
 
 // Current user
 export { type CurrentUser, useCurrentUser } from "./current-user.js";
+
+// Relations (reference fields)
+export {
+	type BoundField,
+	type CreateRelationInput,
+	type EntryRef,
+	type ReferencePageOptions,
+	type RelationDef,
+	type RelationSide,
+	type RelationWithUsage,
+	type UpdateRelationInput,
+	createRelation,
+	deleteRelation,
+	fetchReferenceChildren,
+	fetchReferenceParents,
+	fetchRelation,
+	fetchRelations,
+	updateRelation,
+} from "./relations.js";
+
+// Entry edit locks
+export {
+	type EntryLockHolder,
+	type EntryLockStatus,
+	acquireEntryLock,
+	releaseEntryLock,
+	entryLockRefusal,
+} from "./entry-lock.js";
+
+// Editorial comment threads
+export {
+	type EditorialAnchorUpdate,
+	type EditorialComment,
+	type EditorialEntry,
+	type EditorialPerson,
+	type EditorialThread,
+	type EditorialThreadStatus,
+	createEditorialThread,
+	deleteEditorialComment,
+	deleteEditorialThread,
+	editEditorialComment,
+	fetchEditorialMentionable,
+	fetchEditorialThreads,
+	replyToEditorialThread,
+	setEditorialThreadStatus,
+	updateEditorialAnchors,
+} from "./editorial-threads.js";

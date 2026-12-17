@@ -1,0 +1,194 @@
+[
+	{
+		"file": "before-1440-ltr.png",
+		"requested_css_viewport": {
+			"width": 1440,
+			"height": 900
+		},
+		"raster": {
+			"width": 1152,
+			"height": 720
+		},
+		"sha256": "72c9c8bf3330119b95059b835ab03e590f68c7a80fbaf4e4074e33e53c4b34d7"
+	},
+	{
+		"file": "after-1440-ltr.png",
+		"requested_css_viewport": {
+			"width": 1440,
+			"height": 900
+		},
+		"raster": {
+			"width": 1152,
+			"height": 720
+		},
+		"sha256": "72c9c8bf3330119b95059b835ab03e590f68c7a80fbaf4e4074e33e53c4b34d7"
+	},
+	{
+		"file": "checking-1440-ltr.png",
+		"requested_css_viewport": {
+			"width": 1440,
+			"height": 900
+		},
+		"raster": {
+			"width": 1152,
+			"height": 720
+		},
+		"sha256": "c783ec5a3a2d73da70f185b04348f6422adcaceefd800add64470b7243b96754"
+	},
+	{
+		"file": "failed-1440-ltr.png",
+		"requested_css_viewport": {
+			"width": 1440,
+			"height": 900
+		},
+		"raster": {
+			"width": 1152,
+			"height": 720
+		},
+		"sha256": "78044c0142edaeaa520c7f130604662b3204dc621d35bc2785b27d5b139f24b4"
+	},
+	{
+		"file": "before-1440-rtl.png",
+		"requested_css_viewport": {
+			"width": 1440,
+			"height": 900
+		},
+		"raster": {
+			"width": 1152,
+			"height": 720
+		},
+		"sha256": "9fac0bc1324d3bf6f267ced0a33064a4cd5f47c937c0098812156890b2087244"
+	},
+	{
+		"file": "after-1440-rtl.png",
+		"requested_css_viewport": {
+			"width": 1440,
+			"height": 900
+		},
+		"raster": {
+			"width": 1152,
+			"height": 720
+		},
+		"sha256": "9fac0bc1324d3bf6f267ced0a33064a4cd5f47c937c0098812156890b2087244"
+	},
+	{
+		"file": "checking-1440-rtl.png",
+		"requested_css_viewport": {
+			"width": 1440,
+			"height": 900
+		},
+		"raster": {
+			"width": 1152,
+			"height": 720
+		},
+		"sha256": "04c0c05b9232f8988f7c5e71b83cb69a039145ce065650066c8ffb68bfd72bfb"
+	},
+	{
+		"file": "failed-1440-rtl.png",
+		"requested_css_viewport": {
+			"width": 1440,
+			"height": 900
+		},
+		"raster": {
+			"width": 1152,
+			"height": 720
+		},
+		"sha256": "5057681a3418b25ad0459ff84093ef1683b5b23cc41a8c3e891bba21ee055342"
+	},
+	{
+		"file": "before-390-ltr.png",
+		"requested_css_viewport": {
+			"width": 390,
+			"height": 900
+		},
+		"raster": {
+			"width": 312,
+			"height": 720
+		},
+		"sha256": "2d8c6a60fd1fdb3c81476fd733a84350dc5b2472398423965e4d02518fa89004"
+	},
+	{
+		"file": "after-390-ltr.png",
+		"requested_css_viewport": {
+			"width": 390,
+			"height": 900
+		},
+		"raster": {
+			"width": 312,
+			"height": 720
+		},
+		"sha256": "2d8c6a60fd1fdb3c81476fd733a84350dc5b2472398423965e4d02518fa89004"
+	},
+	{
+		"file": "checking-390-ltr.png",
+		"requested_css_viewport": {
+			"width": 390,
+			"height": 900
+		},
+		"raster": {
+			"width": 312,
+			"height": 720
+		},
+		"sha256": "ad4dbe2b3b603bc6841d517c5ce836414b2f419b2a032ecc8c8ff8af5e096c70"
+	},
+	{
+		"file": "failed-390-ltr.png",
+		"requested_css_viewport": {
+			"width": 390,
+			"height": 900
+		},
+		"raster": {
+			"width": 312,
+			"height": 720
+		},
+		"sha256": "80067d07a10aae81dbfc6b911ab4109fe163439f0bd267598e5e55dc734d7e83"
+	},
+	{
+		"file": "before-390-rtl.png",
+		"requested_css_viewport": {
+			"width": 390,
+			"height": 900
+		},
+		"raster": {
+			"width": 312,
+			"height": 720
+		},
+		"sha256": "d137ca58f480e8dc6cd06f2f601cbdfe84050a9a5ca6bffe6e43936ec800f88e"
+	},
+	{
+		"file": "after-390-rtl.png",
+		"requested_css_viewport": {
+			"width": 390,
+			"height": 900
+		},
+		"raster": {
+			"width": 312,
+			"height": 720
+		},
+		"sha256": "d137ca58f480e8dc6cd06f2f601cbdfe84050a9a5ca6bffe6e43936ec800f88e"
+	},
+	{
+		"file": "checking-390-rtl.png",
+		"requested_css_viewport": {
+			"width": 390,
+			"height": 900
+		},
+		"raster": {
+			"width": 312,
+			"height": 720
+		},
+		"sha256": "a1c30d511f06472fb023c8d7ea95c975125b80c36fda25304e70b40f1a220f19"
+	},
+	{
+		"file": "failed-390-rtl.png",
+		"requested_css_viewport": {
+			"width": 390,
+			"height": 900
+		},
+		"raster": {
+			"width": 312,
+			"height": 720
+		},
+		"sha256": "e6be19d2852142024ecf613b334392448649091776b17aa98dd1804bbb4a205b"
+	}
+]

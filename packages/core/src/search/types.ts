@@ -7,11 +7,19 @@
 /**
  * Search configuration for a collection
  */
+export const SEARCH_TOKENIZERS = ["porter unicode61", "unicode61", "trigram"] as const;
+
+export type SearchTokenizer = (typeof SEARCH_TOKENIZERS)[number];
+
 export interface SearchConfig {
 	/** Whether search is enabled for this collection */
 	enabled: boolean;
 	/** Field weights for ranking (higher = more important) */
 	weights?: Record<string, number>;
+	/** Field slug used as the result title, from the collection's titleField. */
+	titleField?: string;
+	/** FTS5 tokenizer configuration (defaults to English Porter stemming) */
+	tokenize?: SearchTokenizer;
 }
 
 /**
@@ -28,6 +36,12 @@ export interface SearchOptions {
 	limit?: number;
 	/** Pagination cursor */
 	cursor?: string;
+	/**
+	 * Which indexed fields to match against (defaults to 'all').
+	 * With 'title', only the collection's title field is matched; collections
+	 * whose title field is not indexed for search return no results.
+	 */
+	scope?: "all" | "title";
 }
 
 /**
@@ -42,6 +56,8 @@ export interface CollectionSearchOptions {
 	limit?: number;
 	/** Pagination cursor */
 	cursor?: string;
+	/** Which indexed fields to match against (defaults to 'all'). */
+	scope?: "all" | "title";
 }
 
 /**
@@ -56,11 +72,25 @@ export interface SearchResult {
 	slug: string | null;
 	/** Content locale */
 	locale: string;
+	/** Locale-aware entry path resolved from the collection URL pattern, when routable. */
+	url?: string;
 	/** Entry title (if available) */
 	title?: string;
-	/** Highlighted snippet showing match context */
+	/**
+	 * Highlighted snippet showing match context.
+	 *
+	 * Sanitized server-side to be safe for `set:html` / `innerHTML`:
+	 * all HTML metacharacters in the source text are escaped, and
+	 * matched terms are wrapped in literal `<mark>...</mark>` tags
+	 * (the only HTML the snippet is allowed to contain).
+	 */
 	snippet?: string;
-	/** Relevance score (higher = more relevant) */
+	/**
+	 * Relevance tie-breaker (higher = more relevant).
+	 * `search()` normalizes to 0–1 per collection; title tiers and shorter
+	 * title-term matches take precedence.
+	 * `searchCollection()` returns the raw BM25 magnitude.
+	 */
 	score: number;
 }
 
@@ -94,6 +124,10 @@ export interface Suggestion {
 	collection: string;
 	/** Entry ID */
 	id: string;
+	/** Entry slug, when available */
+	slug?: string | null;
+	/** Locale-aware entry path resolved from the collection URL pattern, when routable. */
+	url?: string;
 	/** Entry title */
 	title: string;
 }

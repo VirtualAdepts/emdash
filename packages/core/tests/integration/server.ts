@@ -15,15 +15,12 @@
  *   await ctx.cleanup();
  */
 
-import { execFile, spawn } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { spawn } from "node:child_process";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { promisify } from "node:util";
 
 import { EmDashClient } from "../../src/client/index.js";
-
-const execAsync = promisify(execFile);
+import { consumerEnvironment } from "../utils/consumer-environment.js";
 
 // Test regex patterns
 const SESSION_COOKIE_REGEX = /^([^;]+)/;
@@ -36,6 +33,10 @@ const FIXTURE_DIR = resolve(import.meta.dirname, "fixture");
 // Borrow node_modules from demos/simple — it has all the deps we need
 // and is maintained by pnpm workspace resolution.
 const DONOR_NODE_MODULES = resolve(import.meta.dirname, "../../../../demos/simple/node_modules");
+// Parent dir for per-suite fixture copies. In-repo (not os.tmpdir()) so the
+// project root shares a real path tree with emdash's source — see
+// createTestServer's doc comment. Gitignored via tests/integration/.gitignore.
+const SERVERS_BASE = resolve(import.meta.dirname, ".servers");
 
 // ---------------------------------------------------------------------------
 // Types
@@ -47,6 +48,10 @@ export interface TestServerOptions {
 	timeout?: number;
 	/** Seed test data after setup (default: true) */
 	seed?: boolean;
+	/** Additional environment variables to pass to the dev server */
+	env?: Record<string, string>;
+	/** Receives all of the dev server's output, as it arrives */
+	onOutput?: (chunk: string) => void;
 }
 
 export interface TestServerContext {
@@ -73,16 +78,21 @@ export interface TestServerContext {
 // ---------------------------------------------------------------------------
 
 /**
- * Astro requires Node.js >= 22.12.0. Call from a `beforeAll` to fail the
- * suite immediately when the environment is misconfigured rather than
+ * The monorepo's Astro 7.5+ toolchain requires Node.js >= 22.23.4 on Node 22
+ * (Node 24+ bypasses Astro's Node 22 floor check). Call from a `beforeAll` to
+ * fail the suite immediately when the environment is misconfigured rather than
  * silently skipping.
  */
 export function assertNodeVersion(): void {
-	const [major, minor] = process.versions.node.split(".").map(Number) as [number, number];
-	const ok = major! > 22 || (major === 22 && minor! >= 12);
+	const [major, minor, patch] = process.versions.node.split(".").map(Number) as [
+		number,
+		number,
+		number,
+	];
+	const ok = major! > 22 || (major === 22 && (minor! > 23 || (minor === 23 && (patch ?? 0) >= 4)));
 	if (!ok) {
 		throw new Error(
-			`Integration tests require Node.js >= 22.12.0 (running ${process.versions.node}). ` +
+			`Integration tests require Node.js >= 22.23.4 (running ${process.versions.node}). ` +
 				`Update your Node version instead of skipping tests.`,
 		);
 	}
@@ -92,32 +102,15 @@ export function assertNodeVersion(): void {
 // Build guard
 // ---------------------------------------------------------------------------
 
-const WORKSPACE_ROOT = resolve(import.meta.dirname, "../../../..");
 const CLI_BINARY = resolve(import.meta.dirname, "../../dist/cli/index.mjs");
 
-let buildPromise: Promise<void> | null = null;
-
 /**
- * Ensure the workspace is built before starting integration tests.
- * Runs `pnpm build` once (cached across test suites via module-level promise).
- * Skips if the CLI binary already exists.
+ * Assert the integration global setup produced the CLI binary.
  */
-export function ensureBuilt(): Promise<void> {
-	if (!buildPromise) {
-		buildPromise = doBuild();
+export async function ensureBuilt(): Promise<void> {
+	if (!existsSync(CLI_BINARY)) {
+		throw new Error("CLI binary missing after integration global setup");
 	}
-	return buildPromise;
-}
-
-async function doBuild(): Promise<void> {
-	if (existsSync(CLI_BINARY)) return;
-
-	console.log("[integration] Built artifacts missing — running pnpm build...");
-	await execAsync("pnpm", ["build"], {
-		cwd: WORKSPACE_ROOT,
-		timeout: 120_000,
-	});
-	console.log("[integration] Build complete.");
 }
 
 // ---------------------------------------------------------------------------
@@ -143,10 +136,125 @@ async function waitForServer(url: string, timeoutMs: number): Promise<void> {
 /**
  * Create an Astro dev server for integration testing.
  *
- * Runs the fixture in-place to avoid Astro virtual module resolution
- * issues with symlinked temp dirs. Uses a temp directory only for the
- * database file — source files stay at their real paths.
+ * Each server runs from its own copied fixture root. Astro's "another dev
+ * server is already running" guard locks on the project root
+ * (`<root>/.astro/dev.json`), not the port, so suites that share one fixture
+ * dir collide when vitest runs them in parallel (#1604). A per-suite root keeps
+ * the lock isolated and parallelism intact.
+ *
+ * Two non-obvious constraints on that copy:
+ *   - Source files are copied (not symlinked) so the project root resolves to a
+ *     real path — symlinking the root broke Astro virtual module resolution.
+ *   - The copy lives inside the repo (next to this file), not in `os.tmpdir()`.
+ *     `emdash`'s `.astro` UI components (e.g. Comments.astro) resolve through
+ *     the symlinked `node_modules` back to their real path under `packages/core`.
+ *     With a root under `/tmp`, Astro mis-joins that real path onto the temp
+ *     root ("/tmp/.../home/.../Comments.astro") and SSR 500s with "No cached
+ *     compile metadata found". A root sharing the real path tree avoids it.
  */
+function copyFixture() {
+	mkdirSync(SERVERS_BASE, { recursive: true });
+	const workDir = mkdtempSync(join(SERVERS_BASE, "srv-"));
+	// Real copy of the source fixture (everything but node_modules, which is
+	// large and provided via symlink below).
+	cpSync(FIXTURE_DIR, workDir, {
+		recursive: true,
+		filter: (src) => !src.split(/[\\/]/).includes("node_modules"),
+	});
+	const dbPath = join(workDir, "test.db");
+	const uploadsDir = join(workDir, "uploads");
+	const viteCacheDir = join(workDir, ".vite-cache");
+	mkdirSync(uploadsDir, { recursive: true });
+
+	// Borrow the donor node_modules via symlink (resolution still hits real
+	// paths, which is why astro.config.mjs sets vite.server.fs.strict: false).
+	symlinkSync(DONOR_NODE_MODULES, join(workDir, "node_modules"));
+	return { workDir, dbPath, uploadsDir, viteCacheDir };
+}
+
+const VITE_ENV_KEYS = ["BASE_URL", "DEV", "MODE", "PROD", "SSR", "ASSETS_PREFIX", "SITE"];
+
+export interface BuiltTestServerContext {
+	/** Origin of the running server, without Astro's base */
+	baseUrl: string;
+	/** Stop the server and remove the temp directory */
+	cleanup: () => Promise<void>;
+}
+
+/**
+ * Build the fixture with `astro build` and serve the result with Node, for
+ * behaviour that only a production build has. The server is not set up and
+ * has no seeded content.
+ */
+export async function createBuiltTestServer(options: {
+	port: number;
+	/** Environment for both the build and the server */
+	env?: Record<string, string>;
+	/** Path the server is ready to answer, without the origin (default: "/") */
+	readyPath?: string;
+	timeout?: number;
+}): Promise<BuiltTestServerContext> {
+	const { port, timeout = 180_000, readyPath = "/" } = options;
+	await ensureBuilt();
+	const { workDir, dbPath, uploadsDir, viteCacheDir } = copyFixture();
+	const env = consumerEnvironment({
+		// Vitest's NODE_ENV=test would otherwise make this a test-mode build.
+		NODE_ENV: "production",
+		EMDASH_TEST_DB: `file:${dbPath}`,
+		EMDASH_TEST_UPLOADS: uploadsDir,
+		EMDASH_TEST_VITE_CACHE: viteCacheDir,
+		...options.env,
+	});
+	// Vitest puts Vite's own variables in process.env, and a built server merges
+	// process.env into import.meta.env at runtime, so BASE_URL or DEV would leak in.
+	for (const key of VITE_ENV_KEYS) delete env[key];
+
+	let output = "";
+	const capture = (data: Buffer) => {
+		if (process.env.DEBUG) process.stderr.write(`[built:${port}] ${data.toString()}`);
+		output = (output + data.toString()).slice(-5000);
+	};
+
+	const astroBin = join(workDir, "node_modules", ".bin", "astro");
+	const build = spawn(astroBin, ["build"], { cwd: workDir, env, stdio: "pipe" });
+	build.stdout?.on("data", capture);
+	build.stderr?.on("data", capture);
+	const buildCode = await new Promise<number | null>((done) => build.on("close", done));
+	if (buildCode !== 0) {
+		rmSync(workDir, { recursive: true, force: true });
+		throw new Error(`astro build failed (${buildCode}):\n${output}`);
+	}
+
+	const server = spawn(process.execPath, [join(workDir, "dist", "server", "entry.mjs")], {
+		cwd: workDir,
+		env: { ...env, HOST: "127.0.0.1", PORT: String(port) },
+		stdio: "pipe",
+	});
+	server.stdout?.on("data", capture);
+	server.stderr?.on("data", capture);
+
+	let stopped = false;
+	async function cleanup(): Promise<void> {
+		if (stopped) return;
+		stopped = true;
+		server.kill("SIGTERM");
+		await new Promise((r) => setTimeout(r, 500));
+		if (server.exitCode === null) server.kill("SIGKILL");
+		rmSync(workDir, { recursive: true, force: true });
+	}
+
+	const baseUrl = `http://127.0.0.1:${port}`;
+	try {
+		await waitForServer(`${baseUrl}${readyPath}`, timeout);
+	} catch (error) {
+		await cleanup();
+		throw new Error(`${error instanceof Error ? error.message : String(error)}\n${output}`, {
+			cause: error,
+		});
+	}
+	return { baseUrl, cleanup };
+}
+
 export async function createTestServer(options: TestServerOptions): Promise<TestServerContext> {
 	const { port, timeout = 90_000, seed = true } = options;
 	const baseUrl = `http://localhost:${port}`;
@@ -154,32 +262,24 @@ export async function createTestServer(options: TestServerOptions): Promise<Test
 	// --- 0. Ensure workspace is built ---
 	await ensureBuilt();
 
-	// --- 1. Run fixture in-place, temp dir only for DB ---
-	const workDir = FIXTURE_DIR;
-	const tempDataDir = mkdtempSync(join(tmpdir(), "emdash-integration-"));
-	const dbPath = join(tempDataDir, "test.db");
-
-	// Ensure node_modules symlink exists in the fixture dir.
-	// Multiple test suites may race to create this — handle EEXIST gracefully.
-	// The symlink is intentionally never removed: it's shared across concurrent
-	// test suites and gitignored, so cleanup of one suite must not break others.
-	const fixtureNodeModules = join(FIXTURE_DIR, "node_modules");
-	if (!existsSync(fixtureNodeModules)) {
-		try {
-			symlinkSync(DONOR_NODE_MODULES, fixtureNodeModules);
-		} catch (err: unknown) {
-			if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-		}
-	}
+	// --- 1. Copy the fixture into a private per-suite root (in-repo, see above) ---
+	const { workDir, dbPath, uploadsDir, viteCacheDir } = copyFixture();
 
 	// --- 2. Start dev server ---
-	const astroBin = join(fixtureNodeModules, ".bin", "astro");
+	const astroBin = join(workDir, "node_modules", ".bin", "astro");
 	const server = spawn(astroBin, ["dev", "--port", String(port)], {
 		cwd: workDir,
-		env: {
-			...process.env,
+		env: consumerEnvironment({
+			// Force foreground mode: `astro dev` otherwise detects coding-agent
+			// environments and re-spawns itself as a detached background process,
+			// which our SIGTERM cleanup can't reach (leaking the port). With this
+			// set, the spawned process *is* the server, matching CI behavior.
+			ASTRO_DEV_BACKGROUND: "1",
 			EMDASH_TEST_DB: `file:${dbPath}`,
-		},
+			EMDASH_TEST_UPLOADS: uploadsDir,
+			EMDASH_TEST_VITE_CACHE: viteCacheDir,
+			...options.env,
+		}),
 		stdio: "pipe",
 	});
 
@@ -188,6 +288,7 @@ export async function createTestServer(options: TestServerOptions): Promise<Test
 	let serverOutput = "";
 	const MAX_OUTPUT = 5000;
 	function appendOutput(chunk: string): void {
+		options.onOutput?.(chunk);
 		if (process.env.DEBUG) process.stderr.write(`[integration:${port}] ${chunk}`);
 		serverOutput += chunk;
 		if (serverOutput.length > MAX_OUTPUT * 2) {
@@ -213,8 +314,9 @@ export async function createTestServer(options: TestServerOptions): Promise<Test
 			await new Promise((r) => setTimeout(r, 500));
 		}
 
-		// Remove temp data directory
-		rmSync(tempDataDir, { recursive: true, force: true });
+		// Remove the temp fixture root (source copy, DB, uploads, and the
+		// node_modules symlink — rmSync removes the link, not the target).
+		rmSync(workDir, { recursive: true, force: true });
 	}
 
 	try {

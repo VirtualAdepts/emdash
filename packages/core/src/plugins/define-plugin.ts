@@ -1,18 +1,23 @@
 /**
  * definePlugin() Helper
  *
- * Creates a properly typed and normalized plugin definition.
- * Supports two formats:
+ * Native plugin authoring entry. Returns a fully-resolved
+ * `ResolvedPlugin` ready for the host integration to mount.
  *
- * 1. **Native format** -- full PluginDefinition with id, version, capabilities, etc.
- *    Returns a ResolvedPlugin.
- *
- * 2. **Standard format** -- just { hooks, routes }. No id/version/capabilities.
- *    Returns the same object (identity function for type inference).
- *    Metadata comes from the descriptor at config time.
- *
+ * Sandboxed plugins do NOT use this function. They default-export
+ * a bare `{ hooks?, routes? }` object with a `satisfies SandboxedPlugin`
+ * annotation from `emdash/plugin`. See the `emdash` changeset for the
+ * authoring shape.
  */
 
+import { findDarkVariantErrors } from "@emdash-cms/blocks/server";
+import {
+	isJsonPostRouteContract,
+	PLUGIN_CAPABILITIES,
+	type PluginRouteBodyMode,
+} from "@emdash-cms/plugin-types";
+
+import { normalizePluginCapabilities, warnDeprecatedPluginCapabilities } from "./types.js";
 import type {
 	PluginDefinition,
 	ResolvedPlugin,
@@ -20,43 +25,21 @@ import type {
 	ResolvedPluginHooks,
 	ResolvedHook,
 	HookConfig,
+	PluginRouteDefinition,
 	PluginStorageConfig,
-	StandardPluginDefinition,
+	PortableTextBlockConfig,
 } from "./types.js";
 
-// Plugin ID validation patterns
-const SIMPLE_ID = /^[a-z0-9-]+$/;
-const SCOPED_ID = /^@[a-z0-9-]+\/[a-z0-9-]+$/;
-const SEMVER_PATTERN = /^\d+\.\d+\.\d+/;
+const MCP_TOOL_NAME_PATTERN = /^[a-zA-Z0-9_-]+$/;
 
 /**
- * Define an EmDash plugin.
+ * Define a native EmDash plugin.
  *
- * **Standard format** -- the canonical format for plugins that work in both
- * trusted and sandboxed modes. No id/version -- those come from the descriptor.
- *
- * @example
- * ```typescript
- * import { definePlugin } from "emdash";
- *
- * export default definePlugin({
- *   hooks: {
- *     "content:afterSave": {
- *       handler: async (event, ctx) => {
- *         await ctx.kv.set("lastSave", Date.now());
- *       },
- *     },
- *   },
- *   routes: {
- *     status: {
- *       handler: async (routeCtx, ctx) => ({ ok: true }),
- *     },
- *   },
- * });
- * ```
- *
- * **Native format** -- for plugins that need React admin, direct DB access,
- * or other capabilities not available in the sandbox.
+ * Native plugins ship as regular npm modules, get installed via
+ * `pnpm add` + an `astro.config.mjs` edit, and run in the host
+ * process. They have full access to the runtime — capabilities are
+ * still enforced by `PluginContextFactory`, but there is no isolation
+ * boundary.
  *
  * @example
  * ```typescript
@@ -65,7 +48,7 @@ const SEMVER_PATTERN = /^\d+\.\d+\.\d+/;
  * export default definePlugin({
  *   id: "my-plugin",
  *   version: "1.0.0",
- *   capabilities: ["read:content"],
+ *   capabilities: ["content:write"],
  *   hooks: {
  *     "content:beforeSave": async (event, ctx) => {
  *       ctx.log.info("Saving content", { collection: event.collection });
@@ -81,31 +64,49 @@ const SEMVER_PATTERN = /^\d+\.\d+\.\d+/;
  *   }
  * });
  * ```
+ *
+ * Sandboxed-format plugins do not use `definePlugin`. They
+ * default-export a bare `{ hooks?, routes? }` object with a
+ * `satisfies SandboxedPlugin` annotation from `emdash/plugin`. Calling
+ * `definePlugin` with an object that has no `id` throws at runtime
+ * (the type system already rejects it at compile time — this check is
+ * for callers that bypass typechecking). Passing a plugin descriptor
+ * (an object with an `entrypoint`) also throws.
  */
-// Native overload first -- PluginDefinition (with id+version) is more specific
 export function definePlugin<TStorage extends PluginStorageConfig>(
 	definition: PluginDefinition<TStorage>,
-): ResolvedPlugin<TStorage>;
-// Standard overload second -- catches { hooks, routes } without id/version
-export function definePlugin(definition: StandardPluginDefinition): StandardPluginDefinition;
-export function definePlugin<TStorage extends PluginStorageConfig>(
-	definition: PluginDefinition<TStorage> | StandardPluginDefinition,
-): ResolvedPlugin<TStorage> | StandardPluginDefinition {
-	// Standard format: has hooks/routes but no id/version
-	if (!("id" in definition) || !("version" in definition)) {
-		// Validate that the standard format has at least hooks or routes
-		if (!("hooks" in definition) && !("routes" in definition)) {
-			throw new Error(
-				"Standard plugin format requires at least `hooks` or `routes`. " +
-					"For native format, provide `id` and `version`.",
-			);
-		}
-		// Identity function -- return as-is for type inference.
-		// The adapter (adaptSandboxEntry) will convert this to a ResolvedPlugin at build time.
-		return definition;
+): ResolvedPlugin<TStorage> {
+	// Semantic check, not a structural one: `id` is what makes this a
+	// native definition. Sandboxed plugins (the only other shape that
+	// might land here at runtime) intentionally never have an `id` —
+	// identity comes from the manifest's `slug` + `publisher`, computed
+	// at install time. So "no id" is the unambiguous signal that the
+	// caller meant the sandboxed authoring flow.
+	if (typeof definition.id !== "string" || definition.id.length === 0) {
+		throw new Error(
+			`definePlugin() requires \`id\` (got ${typeof definition.id}). ` +
+				"For native plugins, make sure your definition has both `id` and " +
+				"`version`. For sandboxed plugins, drop `definePlugin()` entirely " +
+				"and `export default { hooks, routes } satisfies SandboxedPlugin` " +
+				'from "emdash/plugin" — identity comes from `emdash-plugin.jsonc`.',
+		);
 	}
-
+	// A descriptor's hooks live behind its entrypoint, which definePlugin()
+	// cannot load, so wrapping one would register a plugin that does nothing.
+	if ("entrypoint" in definition) {
+		throw new Error(
+			`definePlugin() received a plugin descriptor for "${definition.id}" (it has an ` +
+				"`entrypoint`). Pass the descriptor directly to the `plugins` array of the " +
+				"emdash() integration instead of wrapping it in definePlugin().",
+		);
+	}
 	return defineNativePlugin(definition);
+}
+
+export function definePluginRoute<TMode extends PluginRouteBodyMode>(
+	route: PluginRouteDefinition<TMode>,
+): PluginRouteDefinition<TMode> {
+	return route;
 }
 
 /**
@@ -114,13 +115,30 @@ export function definePlugin<TStorage extends PluginStorageConfig>(
 function defineNativePlugin<TStorage extends PluginStorageConfig>(
 	definition: PluginDefinition<TStorage>,
 ): ResolvedPlugin<TStorage> {
+	// Declared function-local (not module scope) on purpose. Under
+	// `ssr.noExternal` the worker entry can instantiate native plugins during a
+	// circular module init, reaching this function before module-scope consts
+	// initialize -> "Cannot access 'SIMPLE_ID' before initialization" -> every
+	// route 500s on Cloudflare Workers. Call-time consts evaluate after the
+	// literals are parsed, so the temporal dead zone cannot occur regardless of
+	// bundle ordering.
+	// oxlint-disable-next-line e18e/prefer-static-regex -- avoids circular-init TDZ
+	const SIMPLE_ID = /^[a-z0-9-]+$/;
+	// oxlint-disable-next-line e18e/prefer-static-regex -- avoids circular-init TDZ
+	const SCOPED_ID = /^@[a-z0-9-]+\/[a-z0-9-]+$/;
+	// oxlint-disable-next-line e18e/prefer-static-regex -- avoids circular-init TDZ
+	const SEMVER_PATTERN = /^\d+\.\d+\.\d+/;
+
 	const {
 		id,
+		displayName,
+		description,
 		version,
 		capabilities = [],
 		allowedHosts = [],
 		hooks = {},
 		routes = {},
+		mcp = { tools: {} },
 		admin = {},
 	} = definition;
 
@@ -143,51 +161,111 @@ function defineNativePlugin<TStorage extends PluginStorageConfig>(
 		throw new Error(`Invalid plugin version "${version}". Must be semver format (e.g., "1.0.0").`);
 	}
 
-	// Validate capabilities
-	const validCapabilities = new Set([
-		"network:fetch",
-		"network:fetch:any",
-		"read:content",
-		"write:content",
-		"read:media",
-		"write:media",
-		"read:users",
-		"email:send",
-		"email:provide",
-		"email:intercept",
-		"page:inject",
-	]);
+	for (const [name, tool] of Object.entries(mcp.tools)) {
+		if (!MCP_TOOL_NAME_PATTERN.test(name)) {
+			throw new Error(`Invalid MCP tool name "${name}" in plugin "${id}".`);
+		}
+		const route = routes[tool.route];
+		if (!route) throw new Error(`MCP tool "${name}" references unknown route "${tool.route}".`);
+		if (route.public) throw new Error(`MCP tool "${name}" cannot reference a public route.`);
+		if (route.response === "raw") {
+			throw new Error(`MCP tool "${name}" cannot reference a raw response route.`);
+		}
+		if (!isJsonPostRouteContract(route)) {
+			throw new Error(`MCP tool "${name}" must reference a POST-compatible JSON route.`);
+		}
+		if (!route.permission) {
+			throw new Error(`MCP route "${tool.route}" must declare a permission.`);
+		}
+	}
+
+	for (const [kind, extensions] of [
+		["editor panel", admin.editorPanels],
+		["editor action", admin.editorActions],
+	] as const) {
+		for (const extension of extensions ?? []) {
+			const route = routes[extension.route];
+			if (!route) {
+				throw new Error(
+					`Plugin ${kind} "${extension.id}" references unknown route "${extension.route}".`,
+				);
+			}
+			if (route.public) {
+				throw new Error(`Plugin ${kind} "${extension.id}" must reference a private route.`);
+			}
+			if (!isJsonPostRouteContract(route)) {
+				throw new Error(
+					`Plugin ${kind} "${extension.id}" must reference a route that accepts POST JSON requests and returns JSON.`,
+				);
+			}
+		}
+	}
+
+	if ((admin.pages?.length ?? 0) > 0 || (admin.widgets?.length ?? 0) > 0) {
+		const adminRoute = routes.admin;
+		if (adminRoute && (adminRoute.public === true || !isJsonPostRouteContract(adminRoute))) {
+			throw new Error("Block Kit admin route must accept POST JSON requests and return JSON.");
+		}
+	}
+
+	assertPortableTextBlockFields(id, admin.portableTextBlocks);
+
+	// Validate capabilities. Both current names and deprecated aliases are
+	// accepted; aliases are rewritten to current names below so the runtime only
+	// ever sees the canonical form.
+	const validCapabilities = new Set<string>(PLUGIN_CAPABILITIES);
 	for (const cap of capabilities) {
 		if (!validCapabilities.has(cap)) {
 			throw new Error(`Invalid capability "${cap}" in plugin "${id}".`);
 		}
 	}
 
-	// Capability implications: broader capabilities imply narrower ones
-	const normalizedCapabilities = [...capabilities];
-	if (capabilities.includes("write:content") && !capabilities.includes("read:content")) {
-		normalizedCapabilities.push("read:content");
-	}
-	if (capabilities.includes("write:media") && !capabilities.includes("read:media")) {
-		normalizedCapabilities.push("read:media");
-	}
-	if (capabilities.includes("network:fetch:any") && !capabilities.includes("network:fetch")) {
-		normalizedCapabilities.push("network:fetch");
-	}
+	warnDeprecatedPluginCapabilities(id, capabilities);
+	const normalizedCapabilities = normalizePluginCapabilities(capabilities);
 
 	// Normalize hooks
 	const resolvedHooks = resolveHooks(hooks, id);
 
 	return {
 		id,
+		displayName,
+		description,
 		version,
 		capabilities: normalizedCapabilities,
 		allowedHosts,
 		storage,
 		hooks: resolvedHooks,
 		routes,
+		mcp,
 		admin,
 	};
+}
+
+/**
+ * Reject Portable Text block fields whose `media_picker` `dark_action_id` is
+ * invalid or collides with another key at the top level or inside a repeater.
+ */
+export function assertPortableTextBlockFields(
+	pluginId: string,
+	portableTextBlocks: readonly PortableTextBlockConfig[] | undefined,
+): void {
+	for (const block of portableTextBlocks ?? []) {
+		// Configs from JavaScript plugins and sandboxed descriptors aren't type-checked, so
+		// entries can be null.
+		if (!block || !Array.isArray(block.fields)) continue;
+		const lists: Array<readonly unknown[]> = [block.fields];
+		for (const field of block.fields) {
+			if (field?.type === "repeater" && Array.isArray(field.fields)) lists.push(field.fields);
+		}
+		for (const list of lists) {
+			const [issue] = findDarkVariantErrors(list);
+			if (issue) {
+				throw new Error(
+					`Plugin "${pluginId}" Portable Text block "${block.type}": ${issue.message}.`,
+				);
+			}
+		}
+	}
 }
 
 /**

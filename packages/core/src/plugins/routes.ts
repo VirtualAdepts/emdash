@@ -8,9 +8,58 @@
  *
  */
 
+import type { PluginUiContext } from "@emdash-cms/blocks/server";
+import type {
+	PluginRouteMethod,
+	PluginRouteRequest,
+	PluginRouteResponseMode,
+} from "@emdash-cms/plugin-types";
+import { routeNameSchema } from "@emdash-cms/plugin-types";
+import { z } from "zod";
+
+import { BodyTooLargeError, readRequestText } from "../api/request-body.js";
+import { SiteWriteBlockedError } from "../transfer/fence.js";
 import { PluginContextFactory, type PluginContextFactoryOptions } from "./context.js";
 import { extractRequestMeta } from "./request-meta.js";
-import type { ResolvedPlugin, RouteContext, PluginRoute } from "./types.js";
+import { isPluginRouteError, PluginRouteError } from "./route-error.js";
+import { parseDeclaredPluginRouteInput, PluginRouteRequestError } from "./route-wire.js";
+import type { ResolvedPlugin, RouteContext, PluginRoute, UserInfo } from "./types.js";
+
+export { PluginRouteError };
+
+/**
+ * Body-reading methods on `ctx.request`. EmDash parses each route once before the handler runs and
+ * exposes the result as `ctx.input`. For webhooks, declare `request.body` (`text`, `bytes`, …) and
+ * verify HMAC on `ctx.input` — undeclared JSON routes consume the stream and cannot re-read raw bytes
+ * via `ctx.request`. The guard blocks spent-stream reads with a message pointing at `ctx.input`.
+ */
+const CONSUMED_BODY_METHODS = new Set(["json", "text", "arrayBuffer", "blob", "formData", "bytes"]);
+
+/**
+ * Wrap the request handed to a plugin route handler so an accidental
+ * `ctx.request.json()` (or `.text()`, `.formData()`, …) fails with a message
+ * pointing at `ctx.input` rather than the runtime's cryptic "body already read"
+ * error. Every non-body member passes through unchanged; function members are
+ * bound to the underlying request so methods like `clone()` don't throw an
+ * "Illegal invocation" when called on the proxy.
+ */
+function guardConsumedRequestBody(request: Request): Request {
+	return new Proxy(request, {
+		get(target, prop) {
+			if (typeof prop === "string" && CONSUMED_BODY_METHODS.has(prop)) {
+				return () => {
+					throw new Error(
+						`[emdash] ctx.request.${prop}() is not available inside a plugin route handler: ` +
+							`EmDash has already parsed the request body and exposes it as ctx.input. ` +
+							`Read ctx.input instead of ctx.request.${prop}().`,
+					);
+				};
+			}
+			const value = Reflect.get(target, prop, target);
+			return typeof value === "function" ? value.bind(target) : value;
+		},
+	});
+}
 
 /**
  * Route metadata (public flag) without the handler.
@@ -18,6 +67,108 @@ import type { ResolvedPlugin, RouteContext, PluginRoute } from "./types.js";
  */
 export interface RouteMeta {
 	public: boolean;
+	permission?: string;
+	/**
+	 * Cache-Control value for successful GET responses. Only ever set for
+	 * public routes — authenticated responses must stay `private, no-store`.
+	 */
+	cacheControl?: string;
+	methods?: PluginRouteMethod[];
+	request?: PluginRouteRequest;
+	response?: PluginRouteResponseMode;
+}
+
+export const pluginPublicRouteAcknowledgementSchema = z.array(routeNameSchema);
+
+export type PluginContentCacheInvalidator = (tags: string[]) => Promise<void>;
+
+/**
+ * Build RouteMeta from a route's `public`/`cacheControl` flags. Single source
+ * of truth for the "cacheControl is only ever exposed on public routes"
+ * invariant — used for trusted routes and manifest-declared sandboxed routes.
+ */
+export function buildRouteMeta(route: {
+	public?: boolean;
+	permission?: string;
+	cacheControl?: string;
+	methods?: PluginRouteMethod[];
+	request?: PluginRouteRequest;
+	response?: PluginRouteResponseMode;
+}): RouteMeta {
+	const meta: RouteMeta = { public: route.public === true };
+	if (route.permission !== undefined) meta.permission = route.permission;
+	if (route.methods !== undefined) meta.methods = [...route.methods];
+	if (route.request !== undefined) {
+		meta.request = {
+			...route.request,
+			...(route.request.headers ? { headers: [...route.request.headers] } : {}),
+		};
+	}
+	if (route.response !== undefined) meta.response = route.response;
+	// Private responses are per-user and must never become cacheable, even if
+	// a route sets both flags.
+	if (meta.public && typeof route.cacheControl === "string" && route.cacheControl.length > 0) {
+		meta.cacheControl = route.cacheControl;
+	}
+	return meta;
+}
+
+/**
+ * HTTP methods that carry a request body. Everything else (GET, HEAD, DELETE)
+ * takes its route input from the URL query string.
+ */
+const BODY_METHODS = new Set(["POST", "PUT", "PATCH"]);
+
+/**
+ * Body budget for a plugin route that does not declare `request.body`. Such
+ * routes take any JSON their input schema accepts, including base64 file
+ * payloads (the forms plugin sends each file of up to 10 MiB this way), so the
+ * budget sits well above the declared-route cap.
+ */
+export const UNDECLARED_PLUGIN_ROUTE_BODY_BYTES = 100 * 1024 * 1024;
+
+/**
+ * Parse a plugin route's input from the request, by method.
+ *
+ * Body methods (POST/PUT/PATCH) parse the JSON body, within
+ * `UNDECLARED_PLUGIN_ROUTE_BODY_BYTES`. Bodyless methods (GET/HEAD/DELETE)
+ * have no body, so parse the query string into an object instead. Repeated
+ * keys (`?tag=a&tag=b`) become an array so array schemas work; a single key
+ * stays a scalar.
+ */
+export async function parseRouteInput(
+	request: Request,
+	declaration?: PluginRouteRequest,
+): Promise<unknown> {
+	if (declaration) return parseDeclaredPluginRouteInput(request, declaration);
+	if (BODY_METHODS.has(request.method.toUpperCase())) {
+		let text: string;
+		try {
+			text = await readRequestText(request, UNDECLARED_PLUGIN_ROUTE_BODY_BYTES);
+		} catch (error) {
+			if (error instanceof BodyTooLargeError) {
+				throw new PluginRouteRequestError(
+					`Plugin route request body exceeds ${UNDECLARED_PLUGIN_ROUTE_BODY_BYTES} bytes`,
+					413,
+				);
+			}
+			return undefined;
+		}
+		try {
+			return JSON.parse(text);
+		} catch {
+			// No body or not JSON
+			return undefined;
+		}
+	}
+
+	const params = new URL(request.url).searchParams;
+	const input: Record<string, string | string[]> = {};
+	for (const key of new Set(params.keys())) {
+		const values = params.getAll(key);
+		input[key] = values.length > 1 ? values : values[0];
+	}
+	return input;
 }
 
 /**
@@ -35,6 +186,34 @@ export interface RouteResult<T = unknown> {
 }
 
 /**
+ * Host-side user shape accepted when dispatching a plugin route. Structurally
+ * matches `User` from `@emdash-cms/auth` so hosts can pass `locals.user`
+ * directly without the plugin layer depending on the auth package.
+ */
+export interface RouteCallerInput {
+	id: string;
+	email: string;
+	name: string | null;
+	role: number;
+	createdAt: Date | string;
+}
+
+/**
+ * Convert the host's authenticated user into the read-only `UserInfo` shape
+ * exposed to plugins as `ctx.user`. Strips sensitive/irrelevant fields and
+ * keeps the value structured-clone-safe for sandboxed plugins.
+ */
+export function toRouteCallerInfo(user: RouteCallerInput): UserInfo {
+	return {
+		id: user.id,
+		email: user.email,
+		name: user.name,
+		role: user.role,
+		createdAt: typeof user.createdAt === "string" ? user.createdAt : user.createdAt.toISOString(),
+	};
+}
+
+/**
  * Route invocation options
  */
 export interface InvokeRouteOptions {
@@ -42,6 +221,13 @@ export interface InvokeRouteOptions {
 	request: Request;
 	/** Request body (already parsed) */
 	body?: unknown;
+	/**
+	 * Authenticated caller resolved by the host, exposed to the handler as
+	 * `ctx.user`. Undefined for public routes and unbound machine tokens.
+	 */
+	user?: UserInfo;
+	/** Host-attested context for a validated Block Kit request. */
+	ui?: PluginUiContext;
 }
 
 /**
@@ -50,10 +236,12 @@ export interface InvokeRouteOptions {
 export class PluginRouteHandler {
 	private contextFactory: PluginContextFactory;
 	private plugin: ResolvedPlugin;
+	private trustedProxyHeaders: string[];
 
 	constructor(plugin: ResolvedPlugin, factoryOptions: PluginContextFactoryOptions) {
 		this.plugin = plugin;
 		this.contextFactory = new PluginContextFactory(factoryOptions);
+		this.trustedProxyHeaders = factoryOptions.trustedProxyHeaders ?? [];
 	}
 
 	/**
@@ -83,7 +271,7 @@ export class PluginRouteHandler {
 					error: {
 						code: "VALIDATION_ERROR",
 						message: "Invalid request body",
-						details: parseResult.error.format(),
+						details: z.formatError(parseResult.error),
 					},
 					status: 400,
 				};
@@ -98,8 +286,13 @@ export class PluginRouteHandler {
 		const routeContext: RouteContext = {
 			...baseContext,
 			input: validatedInput,
-			request: options.request,
-			requestMeta: extractRequestMeta(options.request),
+			// The body is already parsed into `input`; guard `ctx.request`'s
+			// body-reading methods so a re-read fails with an actionable message.
+			// Metadata extraction uses the original request (headers only).
+			request: guardConsumedRequestBody(options.request),
+			requestMeta: extractRequestMeta(options.request, this.trustedProxyHeaders),
+			user: options.user,
+			ui: options.ui,
 		};
 
 		// Execute handler
@@ -111,8 +304,15 @@ export class PluginRouteHandler {
 				status: 200,
 			};
 		} catch (error) {
+			if (error instanceof SiteWriteBlockedError) {
+				return {
+					success: false,
+					error: { code: error.code, message: error.message },
+					status: error.status,
+				};
+			}
 			// Handle known error types
-			if (error instanceof PluginRouteError) {
+			if (isPluginRouteError(error)) {
 				return {
 					success: false,
 					error: {
@@ -158,65 +358,7 @@ export class PluginRouteHandler {
 	getRouteMeta(name: string): RouteMeta | null {
 		const route: PluginRoute | undefined = this.plugin.routes[name];
 		if (!route) return null;
-		return { public: route.public === true };
-	}
-}
-
-/**
- * Error class for plugin routes
- * Allows plugins to return structured errors with specific HTTP status codes
- */
-export class PluginRouteError extends Error {
-	constructor(
-		public code: string,
-		message: string,
-		public status: number = 400,
-		public details?: unknown,
-	) {
-		super(message);
-		this.name = "PluginRouteError";
-	}
-
-	/**
-	 * Create a bad request error (400)
-	 */
-	static badRequest(message: string, details?: unknown): PluginRouteError {
-		return new PluginRouteError("BAD_REQUEST", message, 400, details);
-	}
-
-	/**
-	 * Create an unauthorized error (401)
-	 */
-	static unauthorized(message: string = "Unauthorized"): PluginRouteError {
-		return new PluginRouteError("UNAUTHORIZED", message, 401);
-	}
-
-	/**
-	 * Create a forbidden error (403)
-	 */
-	static forbidden(message: string = "Forbidden"): PluginRouteError {
-		return new PluginRouteError("FORBIDDEN", message, 403);
-	}
-
-	/**
-	 * Create a not found error (404)
-	 */
-	static notFound(message: string = "Not found"): PluginRouteError {
-		return new PluginRouteError("NOT_FOUND", message, 404);
-	}
-
-	/**
-	 * Create a conflict error (409)
-	 */
-	static conflict(message: string, details?: unknown): PluginRouteError {
-		return new PluginRouteError("CONFLICT", message, 409, details);
-	}
-
-	/**
-	 * Create an internal error (500)
-	 */
-	static internal(message: string = "Internal error"): PluginRouteError {
-		return new PluginRouteError("INTERNAL_ERROR", message, 500);
+		return buildRouteMeta(route);
 	}
 }
 

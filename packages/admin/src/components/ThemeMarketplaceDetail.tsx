@@ -8,25 +8,24 @@
  * - Demo + repository links
  */
 
-import { Badge, Button } from "@cloudflare/kumo";
+import { Badge, Button, LinkButton } from "@cloudflare/kumo";
 import { useLingui } from "@lingui/react/macro";
 import {
-	ArrowLeft,
 	ArrowSquareOut,
 	Eye,
 	GithubLogo,
 	Globe,
 	Palette,
 	ShieldCheck,
-	CaretLeft,
-	CaretRight,
 	X,
 } from "@phosphor-icons/react";
 import { useQuery, useMutation } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import * as React from "react";
 
+import { apiPath, tryPath } from "../api-path.js";
 import { fetchTheme, generatePreviewUrl } from "../lib/api/theme-marketplace.js";
+import { ArrowPrev, CaretNext, CaretPrev } from "./ArrowIcons.js";
 
 /** Only allow safe URL protocols for external links */
 function isSafeUrl(url: string): boolean {
@@ -81,10 +80,10 @@ export function ThemeMarketplaceDetail({ themeId }: ThemeMarketplaceDetailProps)
 		return (
 			<div className="space-y-4">
 				<Link
-					to={"/themes/marketplace" as "/"}
+					to={"/themes/marketplace"}
 					className="inline-flex items-center gap-1 text-sm text-kumo-subtle hover:text-kumo-default"
 				>
-					<ArrowLeft className="h-4 w-4" />
+					<ArrowPrev className="h-4 w-4" />
 					{t`Back to Themes`}
 				</Link>
 				<div className="rounded-lg border border-kumo-danger/50 bg-kumo-danger/10 p-6 text-center">
@@ -98,17 +97,17 @@ export function ThemeMarketplaceDetail({ themeId }: ThemeMarketplaceDetailProps)
 	}
 
 	const thumbnailUrl = theme.hasThumbnail
-		? `/_emdash/api/admin/themes/marketplace/${encodeURIComponent(theme.id)}/thumbnail`
+		? (tryPath(() => apiPath`/_emdash/api/admin/themes/marketplace/${theme.id}/thumbnail`) ?? null)
 		: null;
 
 	return (
 		<div className="space-y-6">
 			{/* Back link */}
 			<Link
-				to={"/themes/marketplace" as "/"}
+				to={"/themes/marketplace"}
 				className="inline-flex items-center gap-1 text-sm text-kumo-subtle hover:text-kumo-default"
 			>
-				<ArrowLeft className="h-4 w-4" />
+				<ArrowPrev className="h-4 w-4" />
 				{t`Back to Themes`}
 			</Link>
 
@@ -119,14 +118,14 @@ export function ThemeMarketplaceDetail({ themeId }: ThemeMarketplaceDetailProps)
 						<img src={thumbnailUrl} alt="" className="h-16 w-16 rounded-lg object-cover" />
 					) : (
 						<div className="flex h-16 w-16 items-center justify-center rounded-lg bg-kumo-brand/10">
-							<Palette className="h-8 w-8 text-kumo-brand" />
+							<Palette className="h-8 w-8 text-kumo-link" />
 						</div>
 					)}
 					<div>
-						<h1 className="text-2xl font-bold">{theme.name}</h1>
+						<h1 className="text-2xl font-semibold leading-tight">{theme.name}</h1>
 						<div className="mt-1 flex items-center gap-2 text-sm text-kumo-subtle">
 							<span>{theme.author.name}</span>
-							{theme.author.verified && <ShieldCheck className="h-4 w-4 text-kumo-brand" />}
+							{theme.author.verified && <ShieldCheck className="h-4 w-4 text-kumo-link" />}
 						</div>
 						{theme.description && (
 							<p className="mt-2 text-sm text-kumo-subtle max-w-xl">{theme.description}</p>
@@ -140,18 +139,14 @@ export function ThemeMarketplaceDetail({ themeId }: ThemeMarketplaceDetailProps)
 						variant="primary"
 						onClick={() => previewMutation.mutate()}
 						disabled={previewMutation.isPending}
+						icon={<Eye />}
 					>
-						<Eye className="me-2 h-4 w-4" />
 						{previewMutation.isPending ? t`Loading...` : t`Try with my data`}
 					</Button>
 					{theme.demoUrl && isSafeUrl(theme.demoUrl) && (
-						<Button
-							variant="outline"
-							onClick={() => window.open(theme.demoUrl!, "_blank", "noopener")}
-						>
-							<ArrowSquareOut className="me-2 h-4 w-4" />
+						<LinkButton href={theme.demoUrl} external variant="outline" icon={<ArrowSquareOut />}>
 							{t`Demo`}
-						</Button>
+						</LinkButton>
 					)}
 				</div>
 			</div>
@@ -220,7 +215,7 @@ export function ThemeMarketplaceDetail({ themeId }: ThemeMarketplaceDetailProps)
 								href={theme.repositoryUrl}
 								target="_blank"
 								rel="noopener noreferrer"
-								className="inline-flex items-center gap-1.5 text-sm text-kumo-brand hover:underline"
+								className="inline-flex items-center gap-1.5 text-sm text-kumo-link hover:underline"
 							>
 								<GithubLogo className="h-4 w-4" />
 								{t`Repository`}
@@ -231,7 +226,7 @@ export function ThemeMarketplaceDetail({ themeId }: ThemeMarketplaceDetailProps)
 								href={theme.homepageUrl}
 								target="_blank"
 								rel="noopener noreferrer"
-								className="inline-flex items-center gap-1.5 text-sm text-kumo-brand hover:underline"
+								className="inline-flex items-center gap-1.5 text-sm text-kumo-link hover:underline"
 							>
 								<Globe className="h-4 w-4" />
 								{t`Homepage`}
@@ -313,14 +308,14 @@ function Lightbox({
 							className="absolute start-2 top-1/2 -translate-y-1/2 rounded-full bg-kumo-base/80 p-2 shadow hover:bg-kumo-base"
 							aria-label={t`Previous`}
 						>
-							<CaretLeft className="h-5 w-5" />
+							<CaretPrev className="h-5 w-5" />
 						</button>
 						<button
 							onClick={onNext}
 							className="absolute end-2 top-1/2 -translate-y-1/2 rounded-full bg-kumo-base/80 p-2 shadow hover:bg-kumo-base"
 							aria-label={t`Next`}
 						>
-							<CaretRight className="h-5 w-5" />
+							<CaretNext className="h-5 w-5" />
 						</button>
 					</>
 				)}

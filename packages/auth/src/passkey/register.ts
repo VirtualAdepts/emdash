@@ -6,6 +6,7 @@
  */
 
 import { ECDSAPublicKey, p256 } from "@oslojs/crypto/ecdsa";
+import { RSAPublicKey } from "@oslojs/crypto/rsa";
 import { encodeBase64urlNoPadding, decodeBase64urlIgnorePadding } from "@oslojs/encoding";
 import {
 	parseAttestationObject,
@@ -20,12 +21,21 @@ import {
 
 import { generateToken } from "../tokens.js";
 import type { Credential, NewCredential, AuthAdapter, User, DeviceType } from "../types.js";
+import {
+	createContextBoundChallenge,
+	decodeChallengeContext,
+	encodeChallengeContext,
+	verifyContextBoundChallenge,
+} from "./challenge-context.js";
+import type { ChallengeContextBinding, ChallengeContextCodec } from "./challenge-context.js";
 import type {
 	RegistrationOptions,
 	RegistrationResponse,
 	VerifiedRegistration,
 	ChallengeStore,
 	PasskeyConfig,
+	AtomicChallengeStore,
+	VerifiedRegistrationWithContext,
 } from "./types.js";
 
 const CHALLENGE_TTL = 5 * 60 * 1000; // 5 minutes
@@ -35,19 +45,27 @@ export type { PasskeyConfig };
 /**
  * Generate registration options for creating a new passkey
  */
-export async function generateRegistrationOptions(
+export async function generateRegistrationOptions<Type extends string, Context>(
 	config: PasskeyConfig,
 	user: Pick<User, "id" | "email" | "name">,
-	existingCredentials: Credential[],
-	challengeStore: ChallengeStore,
+	existingCredentials: Array<Pick<Credential, "id" | "transports">>,
+	challengeStore: Pick<ChallengeStore, "set">,
+	challengeContext?: ChallengeContextBinding<Type, Context>,
 ): Promise<RegistrationOptions> {
-	const challenge = generateToken();
+	const serializedContext = challengeContext
+		? encodeChallengeContext(challengeContext.codec, challengeContext.value)
+		: undefined;
+	const nonce = generateToken();
+	const challenge = serializedContext
+		? createContextBoundChallenge(nonce, serializedContext)
+		: nonce;
 
 	// Store challenge for verification
 	await challengeStore.set(challenge, {
 		type: "registration",
 		userId: user.id,
 		expiresAt: Date.now() + CHALLENGE_TTL,
+		...(serializedContext ? { context: serializedContext } : {}),
 	});
 
 	// Encode user ID as base64url
@@ -73,7 +91,7 @@ export async function generateRegistrationOptions(
 		attestation: "none", // We don't need attestation for our use case
 		authenticatorSelection: {
 			residentKey: "preferred", // Allow discoverable credentials
-			userVerification: "preferred",
+			userVerification: config.userVerification ?? "preferred",
 		},
 		excludeCredentials: existingCredentials.map((cred) => ({
 			type: "public-key" as const,
@@ -86,11 +104,23 @@ export async function generateRegistrationOptions(
 /**
  * Verify a registration response and extract credential data
  */
-export async function verifyRegistrationResponse(
+export function verifyRegistrationResponse<Type extends string, Context>(
+	config: PasskeyConfig,
+	response: RegistrationResponse,
+	challengeStore: AtomicChallengeStore,
+	challengeContext: ChallengeContextCodec<Type, Context>,
+): Promise<VerifiedRegistrationWithContext<Context>>;
+export function verifyRegistrationResponse(
 	config: PasskeyConfig,
 	response: RegistrationResponse,
 	challengeStore: ChallengeStore,
-): Promise<VerifiedRegistration> {
+): Promise<VerifiedRegistration>;
+export async function verifyRegistrationResponse<Type extends string, Context>(
+	config: PasskeyConfig,
+	response: RegistrationResponse,
+	challengeStore: ChallengeStore | AtomicChallengeStore,
+	challengeContext?: ChallengeContextCodec<Type, Context>,
+): Promise<VerifiedRegistration | VerifiedRegistrationWithContext<Context>> {
 	// Decode the response
 	const clientDataJSON = decodeBase64urlIgnorePadding(response.response.clientDataJSON);
 	const attestationObject = decodeBase64urlIgnorePadding(response.response.attestationObject);
@@ -105,7 +135,13 @@ export async function verifyRegistrationResponse(
 
 	// Verify challenge - convert Uint8Array back to base64url string (no padding, matching stored format)
 	const challengeString = encodeBase64urlNoPadding(clientData.challenge);
-	const challengeData = await challengeStore.get(challengeString);
+	const consumesAtomically = isAtomicChallengeStore(challengeStore);
+	if (challengeContext && !consumesAtomically) {
+		throw new Error("Typed challenge context requires an atomic challenge store");
+	}
+	const challengeData = consumesAtomically
+		? await challengeStore.consume(challengeString)
+		: await challengeStore.get(challengeString);
 	if (!challengeData) {
 		throw new Error("Challenge not found or expired");
 	}
@@ -113,16 +149,29 @@ export async function verifyRegistrationResponse(
 		throw new Error("Invalid challenge type");
 	}
 	if (challengeData.expiresAt < Date.now()) {
-		await challengeStore.delete(challengeString);
+		if (!consumesAtomically) await challengeStore.delete(challengeString);
 		throw new Error("Challenge expired");
 	}
 
 	// Delete challenge (single-use)
-	await challengeStore.delete(challengeString);
+	if (!consumesAtomically) await challengeStore.delete(challengeString);
+	let contextResult: { present: false } | { present: true; value: Context } = {
+		present: false,
+	};
+	if (challengeData.context !== undefined) {
+		if (!challengeContext) throw new Error("Challenge context decoder required");
+		verifyContextBoundChallenge(challengeString, challengeData.context);
+		contextResult = {
+			present: true,
+			value: decodeChallengeContext(challengeData.context, challengeContext),
+		};
+	} else if (challengeContext) {
+		throw new Error("Challenge context not found");
+	}
 
-	// Verify origin
-	if (clientData.origin !== config.origin) {
-		throw new Error(`Invalid origin: expected ${config.origin}, got ${clientData.origin}`);
+	// Verify origin against the accepted list
+	if (!config.origins.includes(clientData.origin)) {
+		throw new Error(`Invalid origin: ${clientData.origin} not in [${config.origins.join(", ")}]`);
 	}
 
 	// Parse attestation object
@@ -145,6 +194,9 @@ export async function verifyRegistrationResponse(
 	if (!authenticatorData.userPresent) {
 		throw new Error("User presence not verified");
 	}
+	if (config.userVerification === "required" && !authenticatorData.userVerified) {
+		throw new Error("User verification not verified");
+	}
 
 	// Extract credential data
 	if (!authenticatorData.credential) {
@@ -154,12 +206,12 @@ export async function verifyRegistrationResponse(
 	const { credential } = authenticatorData;
 
 	// Verify algorithm is supported and encode public key
-	// Currently only supporting ES256 (ECDSA with P-256)
+	// Supports ES256 (ECDSA P-256, stored as SEC1) and RS256 (RSA, stored as PKIX)
 	const algorithm = credential.publicKey.algorithm();
 	let encodedPublicKey: Uint8Array;
 
 	if (algorithm === coseAlgorithmES256) {
-		// Verify it's EC2 key type
+		// Verify EC2 key type for ES256
 		if (credential.publicKey.type() !== COSEKeyType.EC2) {
 			throw new Error("Expected EC2 key type for ES256");
 		}
@@ -174,10 +226,15 @@ export async function verifyRegistrationResponse(
 			cosePublicKey.y,
 		).encodeSEC1Uncompressed();
 	} else if (algorithm === coseAlgorithmRS256) {
-		// RSA is less common for passkeys, skip for now
-		throw new Error("RS256 not yet supported - please use ES256");
+		// Verify RSA key type for RS256
+		if (credential.publicKey.type() !== COSEKeyType.RSA) {
+			throw new Error("Expected RSA key type for RS256");
+		}
+		const cosePublicKey = credential.publicKey.rsa();
+		// Encode as PKIX format for storage
+		encodedPublicKey = new RSAPublicKey(cosePublicKey.n, cosePublicKey.e).encodePKIX();
 	} else {
-		throw new Error(`Unsupported algorithm: ${algorithm}`);
+		throw new Error(`Unsupported credential algorithm: ${algorithm}`);
 	}
 
 	// Determine device type and backup status
@@ -186,14 +243,27 @@ export async function verifyRegistrationResponse(
 	const deviceType: DeviceType = "singleDevice";
 	const backedUp = false;
 
-	return {
+	const verified: VerifiedRegistration = {
 		credentialId: response.id,
 		publicKey: encodedPublicKey,
+		algorithm,
 		counter: authenticatorData.signatureCounter,
 		deviceType,
 		backedUp,
 		transports: response.response.transports ?? [],
 	};
+	return !contextResult.present ? verified : { ...verified, challengeContext: contextResult.value };
+}
+
+function isAtomicChallengeStore(
+	store: ChallengeStore | AtomicChallengeStore,
+): store is AtomicChallengeStore {
+	return (
+		"atomic" in store &&
+		store.atomic === true &&
+		"consume" in store &&
+		typeof store.consume === "function"
+	);
 }
 
 /**
@@ -221,6 +291,7 @@ export async function registerPasskey(
 		id: verified.credentialId,
 		userId,
 		publicKey: verified.publicKey,
+		algorithm: verified.algorithm,
 		counter: verified.counter,
 		deviceType: verified.deviceType,
 		backedUp: verified.backedUp,

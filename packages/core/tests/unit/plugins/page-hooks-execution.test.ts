@@ -12,9 +12,10 @@
  * broken before the fix.
  */
 
-import Database from "better-sqlite3";
 import { Kysely, SqliteDialect } from "kysely";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+
+import { NodeSqliteCompatDatabase as Database } from "#node-sqlite";
 
 import { HookPipeline } from "../../../src/plugins/hooks.js";
 import type {
@@ -248,7 +249,7 @@ describe("page:fragments hook execution", () => {
 
 		const plugin = createTestPlugin({
 			id: "test-fragment",
-			capabilities: ["page:inject"],
+			capabilities: ["hooks.page-fragments:register"],
 			hooks: {
 				"page:fragments": createTestHook("test-fragment", fragmentHandler),
 			},
@@ -270,7 +271,7 @@ describe("page:fragments hook execution", () => {
 		]);
 	});
 
-	it("requires page:inject capability for page:fragments", () => {
+	it("requires hooks.page-fragments:register capability for page:fragments", () => {
 		const handler: PageFragmentHandler = vi.fn(async () => null);
 
 		const pluginWithoutCap = createTestPlugin({
@@ -296,7 +297,7 @@ describe("page:fragments hook execution", () => {
 
 		const plugin = createTestPlugin({
 			id: "analytics",
-			capabilities: ["page:inject"],
+			capabilities: ["hooks.page-fragments:register"],
 			hooks: {
 				"page:fragments": createTestHook("analytics", fragmentHandler),
 			},

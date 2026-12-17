@@ -1,0 +1,42 @@
+{
+  "kind": "local-source-port-checks",
+  "date": "2026-12-18",
+  "fork_parent": "6f23fad566f8564591099ea7e2bbfd8429b6fa06",
+  "release_parent": "9787470108ded8a82d9a10b15e5953044ea48c46",
+  "node": "22.23.5",
+  "pnpm": "11.9.0",
+  "released_lock_unchanged": true,
+  "released_lock_git_blob_sha256": "15578121de41f7c8899cb23490efbe2eaccbf1fe7e3077ccf3fef8c25bcdf753",
+  "numbered_migrations_unchanged": 101,
+  "root_build": "PASS",
+  "repository_typecheck": "PASS",
+  "lint_quick_diagnostics": 0,
+  "type_aware_lint_diagnostics": 0,
+  "browser_regressions_passed": 326,
+  "blog_astro_check": {
+    "files": 19,
+    "errors": 0,
+    "warnings": 0,
+    "hints": 0
+  },
+  "fork_actions_enabled": false,
+  "fork_ci_executed": false,
+  "image_built_or_started": false,
+  "audit": {
+    "records": 221,
+    "critical": 5,
+    "high": 86,
+    "moderate": 108,
+    "low": 22,
+    "reachability": "unknown; CFWEB-29 adoption blocker"
+  },
+  "logs_sha256": {
+    "fork-build.log": "45bc85cde17fc0cb6a26b228160fc403be348bd0929fba6b0fb7d918a69bc1a5",
+    "fork-typecheck-full.log": "03e2a4cb81789894802b47a95a28c73e8e8a1871643acbe8e276a82b88420794",
+    "fork-lint-full.json": "9bb3b4e063f6b9eea4705346653eeb356d47f00ddeba95404c5c4afef3e19b5b",
+    "fork-lint-quick.json": "752a761cd9f0cb51c215e0bed56c12be21fd77592e4d2c44060e90100709fc68",
+    "fork-regressions.log": "bf5ff331c1eb40fd10a17b2a722e1e54fc71ca6c2e9858692875abf3b37c21c8",
+    "fork-blog-typecheck.log": "ef1465f630506e8f99d3270df8dfbdfb2bf97575d8353ee79c0efd49896d91ef",
+    "fork-audit.json": "3f677be1ce747f5882fe7a2aefce693978ffc270d7ea186098990bee24ebc3b5"
+  }
+}

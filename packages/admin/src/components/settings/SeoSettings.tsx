@@ -1,61 +1,91 @@
 /**
  * SEO Settings sub-page
  *
- * Title separator, search engine verification codes, and robots.txt.
+ * Title separator, search engine verification codes, robots.txt, and the
+ * AI training opt-out.
  */
 
-import { Button, Input, InputArea } from "@cloudflare/kumo";
-import { useLingui } from "@lingui/react/macro";
 import {
-	ArrowLeft,
-	FloppyDisk,
-	CheckCircle,
-	WarningCircle,
-	MagnifyingGlass,
-} from "@phosphor-icons/react";
+	Banner,
+	Button,
+	Field,
+	Input,
+	InputArea,
+	Label,
+	Loader,
+	Switch,
+	useKumoToastManager,
+} from "@cloudflare/kumo";
+import { useLingui } from "@lingui/react/macro";
+import { Upload, WarningCircle, X } from "@phosphor-icons/react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link } from "@tanstack/react-router";
 import * as React from "react";
 
-import { fetchSettings, updateSettings, type SiteSettings } from "../../lib/api";
+import {
+	fetchSettings,
+	updateSettings,
+	type MediaItem,
+	type SiteSettingsUpdate,
+} from "../../lib/api";
+import { MediaPickerModal } from "../MediaPickerModal";
+import { SaveButton } from "../SaveButton.js";
+import { SettingRow, SettingsFrame, SettingsSection } from "./SettingsLayout.js";
+
+function seoSettingsSnapshot(settings: SiteSettingsUpdate) {
+	return JSON.stringify({
+		titleSeparator: settings.seo?.titleSeparator ?? "",
+		defaultOgImage: settings.seo?.defaultOgImage ?? null,
+		googleVerification: settings.seo?.googleVerification ?? "",
+		bingVerification: settings.seo?.bingVerification ?? "",
+		robotsTxt: settings.seo?.robotsTxt ?? "",
+		disallowAiTraining: settings.seo?.disallowAiTraining === true,
+	});
+}
 
 export function SeoSettings() {
 	const { t } = useLingui();
 	const queryClient = useQueryClient();
+	const toastManager = useKumoToastManager();
 
-	const { data: settings, isLoading } = useQuery({
+	const {
+		data: settings,
+		isLoading,
+		error: loadError,
+	} = useQuery({
 		queryKey: ["settings"],
 		queryFn: fetchSettings,
 		staleTime: Infinity,
 	});
 
-	const [formData, setFormData] = React.useState<Partial<SiteSettings>>({});
-	const [saveStatus, setSaveStatus] = React.useState<{
-		type: "success" | "error";
-		message: string;
-	} | null>(null);
+	const [formData, setFormData] = React.useState<SiteSettingsUpdate>({});
+	const [savedFormData, setSavedFormData] = React.useState<SiteSettingsUpdate>({});
+	const [ogImagePickerOpen, setOgImagePickerOpen] = React.useState(false);
 
 	React.useEffect(() => {
-		if (settings) setFormData(settings);
+		if (settings) {
+			setFormData(settings);
+			setSavedFormData(settings);
+		}
 	}, [settings]);
 
-	React.useEffect(() => {
-		if (saveStatus) {
-			const timer = setTimeout(setSaveStatus, 3000, null);
-			return () => clearTimeout(timer);
-		}
-	}, [saveStatus]);
+	const isDirty = React.useMemo(
+		() => seoSettingsSnapshot(formData) !== seoSettingsSnapshot(savedFormData),
+		[formData, savedFormData],
+	);
 
 	const saveMutation = useMutation({
-		mutationFn: (data: Partial<SiteSettings>) => updateSettings(data),
-		onSuccess: () => {
+		mutationFn: (data: SiteSettingsUpdate) => updateSettings(data),
+		onSuccess: (_savedSettings, submittedSettings) => {
+			setSavedFormData(submittedSettings);
 			void queryClient.invalidateQueries({ queryKey: ["settings"] });
-			setSaveStatus({ type: "success", message: t`SEO settings saved` });
+			toastManager.add({ title: t`SEO settings saved`, variant: "success", timeout: 3000 });
 		},
 		onError: (error) => {
-			setSaveStatus({
-				type: "error",
-				message: error instanceof Error ? error.message : t`Failed to save settings`,
+			toastManager.add({
+				title: t`Failed to save settings`,
+				description: error instanceof Error ? error.message : t`An error occurred`,
+				variant: "error",
+				timeout: 3000,
 			});
 		},
 	});
@@ -75,97 +105,207 @@ export function SeoSettings() {
 		}));
 	};
 
+	const handleDefaultOgImageSelect = (media: MediaItem) => {
+		setFormData((prev) => ({
+			...prev,
+			seo: {
+				...prev.seo,
+				defaultOgImage: { mediaId: media.id, alt: media.alt || "", url: media.url },
+			},
+		}));
+		setOgImagePickerOpen(false);
+	};
+
+	const handleDefaultOgImageRemove = () => {
+		setFormData((prev) => ({
+			...prev,
+			seo: { ...prev.seo, defaultOgImage: null },
+		}));
+	};
+
+	const title = t`SEO Settings`;
+	const description = t`Search engine optimization and verification`;
+
+	const saveAction = (
+		<SaveButton
+			type="submit"
+			form="seo-settings-form"
+			isDirty={isDirty}
+			isSaving={saveMutation.isPending}
+			announce={!isLoading}
+		/>
+	);
+
 	if (isLoading) {
 		return (
-			<div className="space-y-6">
-				<div className="flex items-center gap-3">
-					<Link to="/settings">
-						<Button variant="ghost" shape="square" aria-label={t`Back to settings`}>
-							<ArrowLeft className="h-4 w-4" />
-						</Button>
-					</Link>
-					<h1 className="text-2xl font-bold">{t`SEO Settings`}</h1>
+			<SettingsFrame title={title} description={description} actions={saveAction}>
+				<div
+					className="flex items-center gap-2 rounded-xl border border-kumo-line bg-kumo-base px-4 py-4 text-sm text-kumo-subtle"
+					role="status"
+				>
+					<Loader size="sm" />
+					<span>{t`Loading settings...`}</span>
 				</div>
-				<div className="rounded-lg border bg-kumo-base p-6">
-					<p className="text-kumo-subtle">{t`Loading settings...`}</p>
-				</div>
-			</div>
+			</SettingsFrame>
+		);
+	}
+
+	if (loadError && settings === undefined) {
+		return (
+			<SettingsFrame title={title} description={description}>
+				<Banner
+					variant="error"
+					title={t`An error occurred`}
+					description={loadError instanceof Error ? loadError.message : t`An error occurred`}
+					role="alert"
+				/>
+			</SettingsFrame>
 		);
 	}
 
 	return (
-		<div className="space-y-6">
-			{/* Header */}
-			<div className="flex items-center gap-3">
-				<Link to="/settings">
-					<Button variant="ghost" shape="square" aria-label={t`Back to settings`}>
-						<ArrowLeft className="h-4 w-4" />
-					</Button>
-				</Link>
-				<h1 className="text-2xl font-bold">{t`SEO Settings`}</h1>
-			</div>
-
-			{/* Status banner */}
-			{saveStatus && (
-				<div
-					className={`flex items-center gap-2 rounded-lg border p-3 text-sm ${
-						saveStatus.type === "success"
-							? "border-green-200 bg-green-50 text-green-800 dark:border-green-800 dark:bg-green-950/30 dark:text-green-200"
-							: "border-red-200 bg-red-50 text-red-800 dark:border-red-800 dark:bg-red-950/30 dark:text-red-200"
-					}`}
-				>
-					{saveStatus.type === "success" ? (
-						<CheckCircle className="h-4 w-4 flex-shrink-0" />
-					) : (
-						<WarningCircle className="h-4 w-4 flex-shrink-0" />
-					)}
-					{saveStatus.message}
-				</div>
-			)}
-
-			<form onSubmit={handleSubmit} className="space-y-6">
-				<div className="rounded-lg border bg-kumo-base p-6">
-					<div className="flex items-center gap-2 mb-4">
-						<MagnifyingGlass className="h-5 w-5 text-kumo-subtle" />
-						<h2 className="text-lg font-semibold">{t`Search Engine Optimization`}</h2>
-					</div>
-					<div className="space-y-4">
+		<SettingsFrame title={title} description={description} actions={saveAction}>
+			<form id="seo-settings-form" onSubmit={handleSubmit} className="grid gap-8">
+				<SettingsSection title={t`Search Engine Optimization`}>
+					<SettingRow>
 						<Input
 							label={t`Title Separator`}
-							value={formData.seo?.titleSeparator || "|"}
+							value={formData.seo?.titleSeparator ?? ""}
+							placeholder="|"
 							onChange={(e) => handleSeoChange("titleSeparator", e.target.value)}
 							description={t`Character between page title and site name (e.g., "My Post | My Site")`}
 						/>
+					</SettingRow>
+					<SettingRow>
+						<Field
+							label={t`Default Social Image`}
+							description={t`Used as the fallback Open Graph image when a page has none. Recommended size: 1200×630.`}
+						>
+							{/* A missing URL can represent an orphaned media reference, so mediaId remains the configured-state signal. */}
+							{formData.seo?.defaultOgImage?.mediaId ? (
+								<div className="grid gap-3">
+									{formData.seo.defaultOgImage.url ? (
+										<img
+											src={formData.seo.defaultOgImage.url}
+											alt={formData.seo.defaultOgImage.alt || t`Default social image`}
+											className="emdash-media-transparency-grid h-32 max-w-full rounded border border-kumo-line object-contain p-2"
+										/>
+									) : (
+										<div
+											className="flex min-h-32 items-start gap-2 rounded border border-dashed border-kumo-line bg-kumo-tint px-3 py-2 text-sm leading-5 text-kumo-subtle"
+											role="status"
+										>
+											<span className="flex h-5 shrink-0 items-center" aria-hidden="true">
+												<WarningCircle className="h-4 w-4" />
+											</span>
+											<span>{t`The referenced image is no longer available. Pick a new one or remove the reference.`}</span>
+										</div>
+									)}
+									<div className="flex flex-wrap gap-3">
+										<Button
+											type="button"
+											variant="outline"
+											size="sm"
+											icon={<Upload />}
+											onClick={() => setOgImagePickerOpen(true)}
+										>
+											{t`Change Image`}
+										</Button>
+										<Button
+											type="button"
+											variant="outline"
+											size="sm"
+											icon={<X />}
+											onClick={handleDefaultOgImageRemove}
+										>
+											{t`Remove`}
+										</Button>
+									</div>
+								</div>
+							) : (
+								<Button
+									type="button"
+									variant="outline"
+									icon={<Upload />}
+									onClick={() => setOgImagePickerOpen(true)}
+								>
+									{t`Select Image`}
+								</Button>
+							)}
+						</Field>
+					</SettingRow>
+				</SettingsSection>
+
+				<SettingsSection title={t`Search Engine Verification`}>
+					<SettingRow>
 						<Input
+							dir="ltr"
 							label={t`Google Verification`}
 							value={formData.seo?.googleVerification || ""}
 							onChange={(e) => handleSeoChange("googleVerification", e.target.value)}
 							description={t`Meta tag content for Google Search Console verification`}
 						/>
+					</SettingRow>
+					<SettingRow>
 						<Input
+							dir="ltr"
 							label={t`Bing Verification`}
 							value={formData.seo?.bingVerification || ""}
 							onChange={(e) => handleSeoChange("bingVerification", e.target.value)}
 							description={t`Meta tag content for Bing Webmaster Tools verification`}
 						/>
+					</SettingRow>
+				</SettingsSection>
+
+				<SettingsSection title={t`robots.txt`}>
+					<SettingRow>
 						<InputArea
-							label="robots.txt"
+							dir="ltr"
+							label={t`robots.txt`}
 							value={formData.seo?.robotsTxt || ""}
 							onChange={(e) => handleSeoChange("robotsTxt", e.target.value)}
 							rows={5}
 							description={t`Custom robots.txt content. Leave empty to use the default.`}
 						/>
-					</div>
-				</div>
+					</SettingRow>
+					<SettingRow className="flex items-start justify-between gap-6">
+						<div className="grid gap-1">
+							<Label htmlFor="seo-disallow-ai-training">{t`Disallow AI training`}</Label>
+							<p id="seo-disallow-ai-training-description" className="text-sm text-kumo-subtle">
+								{t`Adds rules to robots.txt that ask AI crawlers not to use this site for training. Search engines can still index it.`}
+							</p>
+						</div>
+						<Switch
+							id="seo-disallow-ai-training"
+							className="shrink-0"
+							checked={formData.seo?.disallowAiTraining === true}
+							onCheckedChange={(checked) => handleSeoChange("disallowAiTraining", checked)}
+							aria-label={t`Disallow AI training`}
+							aria-describedby="seo-disallow-ai-training-description"
+						/>
+					</SettingRow>
+				</SettingsSection>
 
-				{/* Save Button */}
 				<div className="flex justify-end">
-					<Button type="submit" disabled={saveMutation.isPending} icon={<FloppyDisk />}>
-						{saveMutation.isPending ? t`Saving...` : t`Save SEO Settings`}
-					</Button>
+					<SaveButton
+						type="submit"
+						isDirty={isDirty}
+						isSaving={saveMutation.isPending}
+						announce={false}
+					/>
 				</div>
 			</form>
-		</div>
+
+			{/* Local raster images produce resolvable stored references suitable for social-card scrapers. */}
+			<MediaPickerModal
+				open={ogImagePickerOpen}
+				onOpenChange={setOgImagePickerOpen}
+				onSelect={handleDefaultOgImageSelect}
+				mimeTypeFilters={["image/jpeg", "image/png", "image/webp", "image/gif"]}
+				localOnly
+				title={t`Select default social image`}
+			/>
+		</SettingsFrame>
 	);
 }
 

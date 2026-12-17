@@ -7,7 +7,7 @@
  */
 
 import { execFile, spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -18,7 +18,35 @@ const execAsync = promisify(execFile);
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 const ROOT = resolve(__dirname, "..");
-const FIXTURE_DIR = resolve(ROOT, "e2e/fixture");
+
+interface Target {
+	fixtureDir: string;
+	buildFilter: string;
+	depsMarkers: string[];
+	usesTempDb: boolean;
+}
+
+const REGISTRY_TEST_PLUGIN_DIST = resolve(ROOT, "packages/plugins/marketplace-test/dist/index.mjs");
+const WORKERD_DIST = resolve(ROOT, "packages/workerd/dist/index.mjs");
+const CLOUDFLARE_DIST = resolve(ROOT, "packages/cloudflare/dist/index.mjs");
+
+const TARGETS: Record<string, Target> = {
+	node: {
+		fixtureDir: resolve(ROOT, "e2e/fixture"),
+		buildFilter: "emdash-e2e-fixture...",
+		depsMarkers: [REGISTRY_TEST_PLUGIN_DIST, WORKERD_DIST],
+		usesTempDb: true,
+	},
+	cloudflare: {
+		fixtureDir: resolve(ROOT, "e2e/fixture-cloudflare"),
+		buildFilter: "emdash-e2e-fixture-cloudflare...",
+		depsMarkers: [CLOUDFLARE_DIST, REGISTRY_TEST_PLUGIN_DIST],
+		usesTempDb: false,
+	},
+};
+
+const TARGET = TARGETS[process.env.EMDASH_E2E_TARGET ?? "node"] ?? TARGETS.node!;
+const FIXTURE_DIR = TARGET.fixtureDir;
 const CLI_BINARY = resolve(ROOT, "packages/core/dist/cli/index.mjs");
 const PORT = 4444;
 const MARKETPLACE_PORT = 4445;
@@ -40,32 +68,45 @@ async function ensureBuilt(): Promise<void> {
 
 /**
  * Ensure all e2e fixture dependencies are built.
- * The CI build filter (--filter emdash...) only builds emdash and its deps,
- * not the fixture's plugin dependencies like @emdash-cms/plugin-color.
+ * Building only `emdash...` leaves out the fixture's built dependencies such
+ * as @emdash-cms/plugin-marketplace-test.
+ * Source-only packages such as @emdash-cms/plugin-color have no dist to check.
  */
 async function ensureFixtureDepsBuilt(): Promise<void> {
-	const colorDist = join(ROOT, "packages/plugins/color/dist/index.mjs");
-	if (existsSync(colorDist)) return;
+	if (TARGET.depsMarkers.every((marker) => existsSync(marker))) return;
 	console.log("[pw] Building e2e fixture dependencies...");
-	await execAsync("pnpm", ["run", "--filter", "emdash-e2e-fixture...", "build"], {
+	await execAsync("pnpm", ["run", "--filter", TARGET.buildFilter, "build"], {
 		cwd: ROOT,
-		timeout: 120_000,
+		timeout: 180_000,
 	});
 	console.log("[pw] Fixture deps built.");
 }
 
-async function waitForServer(url: string, timeoutMs: number): Promise<void> {
+/**
+ * Poll an endpoint until it returns a 2xx. We gate on a real success rather
+ * than "server responding" because the dev server's Vite dep optimizer 500s on
+ * cold start until it finishes pre-bundling -- pronounced under the Cloudflare
+ * (workerd) runner, where the first requests fail with optimize-deps errors.
+ */
+async function waitForOk(url: string, timeoutMs: number, token?: string): Promise<Response> {
 	const start = Date.now();
+	let lastStatus = 0;
+	let lastBody = "";
+	const headers = token ? { Authorization: `Bearer ${token}` } : undefined;
 	while (Date.now() - start < timeoutMs) {
 		try {
-			const res = await fetch(url, { signal: AbortSignal.timeout(2000) });
-			if (res.status > 0) return;
+			const res = await fetch(url, { headers, signal: AbortSignal.timeout(10_000) });
+			if (res.ok) return res;
+			lastStatus = res.status;
+			lastBody = await res.text().catch(() => "");
 		} catch {
-			// Server not ready yet
+			// Server/optimizer not ready yet
 		}
-		await new Promise((r) => setTimeout(r, 500));
+		await new Promise((r) => setTimeout(r, 1000));
 	}
-	throw new Error(`Server at ${url} did not start within ${timeoutMs}ms`);
+	throw new Error(
+		`${url} did not return ok within ${timeoutMs}ms (last ${lastStatus}): ${lastBody.slice(0, 300)}`,
+	);
 }
 
 // ---------------------------------------------------------------------------
@@ -123,6 +164,39 @@ async function apiUploadMedia(
 	return { id: item.id, storageKey: item.storageKey, url: item.url };
 }
 
+async function apiGet(baseUrl: string, token: string, path: string): Promise<any> {
+	const res = await fetch(`${baseUrl}${path}`, {
+		headers: { Authorization: `Bearer ${token}`, Origin: baseUrl },
+	});
+	if (!res.ok) {
+		const text = await res.text().catch(() => "");
+		throw new Error(`GET ${path} failed (${res.status}): ${text}`);
+	}
+	const json: any = await res.json();
+	return json.data ?? json;
+}
+
+/**
+ * Resolve seeded entries to their ids, in the order of `slugs`. The list GET
+ * also warms the content route's module graph, so the media/image POSTs that
+ * follow don't race the dev runner's optimizer on a cold route.
+ */
+async function idsBySlug(
+	baseUrl: string,
+	token: string,
+	collection: string,
+	slugs: string[],
+): Promise<string[]> {
+	const list = await apiGet(baseUrl, token, `/_emdash/api/content/${collection}?limit=100`);
+	const items: Array<{ id: string; slug: string }> = list.items ?? list;
+	const bySlug = new Map(items.map((i) => [i.slug, i.id]));
+	return slugs.map((slug) => {
+		const id = bySlug.get(slug);
+		if (!id) throw new Error(`Seeded ${collection} entry not found for slug "${slug}"`);
+		return id;
+	});
+}
+
 async function seedTestData(
 	baseUrl: string,
 	token: string,
@@ -132,41 +206,25 @@ async function seedTestData(
 	mediaIds: Record<string, string>;
 }> {
 	const collections: string[] = ["posts", "pages"];
-	const contentIds: Record<string, string[]> = {};
 	const mediaIds: Record<string, string> = {};
 
-	// Collections and fields are created by the fixture seed file
-	// (fixture/.emdash/seed.json) during dev-bypass setup.
+	// Collections, fields, taxonomies, sections, and the plain posts/pages are
+	// seeded server-side from the fixture's .emdash/seed.json during dev-bypass.
+	// Resolve their ids by slug (the list GETs also warm the content routes).
+	const postIds = await idsBySlug(baseUrl, token, "posts", [
+		"first-post",
+		"second-post",
+		"draft-post",
+	]);
+	const pageIds = await idsBySlug(baseUrl, token, "pages", ["about", "contact"]);
 
-	const postIds: string[] = [];
-	let result: any;
-
-	result = await apiPost(baseUrl, token, "/_emdash/api/content/posts", {
-		data: { title: "First Post", excerpt: "The very first post" },
-		slug: "first-post",
-	});
-	postIds.push(result.item?.id ?? result.id);
-	await apiPost(baseUrl, token, `/_emdash/api/content/posts/${postIds[0]}/publish`, {});
-
-	result = await apiPost(baseUrl, token, "/_emdash/api/content/posts", {
-		data: { title: "Second Post", excerpt: "Another post" },
-		slug: "second-post",
-	});
-	postIds.push(result.item?.id ?? result.id);
-	await apiPost(baseUrl, token, `/_emdash/api/content/posts/${postIds[1]}/publish`, {});
-
-	result = await apiPost(baseUrl, token, "/_emdash/api/content/posts", {
-		data: { title: "Draft Post", excerpt: "Not published yet" },
-		slug: "draft-post",
-	});
-	postIds.push(result.item?.id ?? result.id);
-
-	// --- Upload test image and create post with image block ---
+	// The image post needs real bytes in storage, so it stays an API flow. The
+	// content route is already warm from the GET above.
 	const testImagePath = join(ROOT, "e2e/fixtures/assets/test-image.png");
 	const media = await apiUploadMedia(baseUrl, token, testImagePath, "test-image.png", "image/png");
 	mediaIds["testImage"] = media.id;
 
-	result = await apiPost(baseUrl, token, "/_emdash/api/content/posts", {
+	const imagePost = await apiPost(baseUrl, token, "/_emdash/api/content/posts", {
 		data: {
 			title: "Post With Image",
 			excerpt: "A post containing an image block",
@@ -197,28 +255,65 @@ async function seedTestData(
 		},
 		slug: "post-with-image",
 	});
-	postIds.push(result.item?.id ?? result.id);
-	await apiPost(baseUrl, token, `/_emdash/api/content/posts/${postIds[3]}/publish`, {});
+	const imagePostId = imagePost.item?.id ?? imagePost.id;
+	await apiPost(baseUrl, token, `/_emdash/api/content/posts/${imagePostId}/publish`, {});
+	postIds.push(imagePostId);
 
-	contentIds["posts"] = postIds;
-
-	const pageIds: string[] = [];
-
-	result = await apiPost(baseUrl, token, "/_emdash/api/content/pages", {
-		data: { title: "About" },
-		slug: "about",
+	const codePost = await apiPost(baseUrl, token, "/_emdash/api/content/posts", {
+		data: {
+			title: "Post With Code",
+			excerpt: "A post containing supported and unsupported code blocks",
+			body: [
+				{
+					_type: "code",
+					_key: "code-js",
+					code: 'const greeting = "hello";\nconsole.log(greeting);',
+					language: "javascript",
+				},
+				{
+					_type: "code",
+					_key: "code-astro",
+					code: '---\nconst title = "Hello";\n---\n<h1>{title}</h1>',
+					language: "astro",
+				},
+			],
+		},
+		slug: "post-with-code",
 	});
-	pageIds.push(result.item?.id ?? result.id);
-	await apiPost(baseUrl, token, `/_emdash/api/content/pages/${pageIds[0]}/publish`, {});
+	const codePostId = codePost.item?.id ?? codePost.id;
+	await apiPost(baseUrl, token, `/_emdash/api/content/posts/${codePostId}/publish`, {});
+	postIds.push(codePostId);
 
-	result = await apiPost(baseUrl, token, "/_emdash/api/content/pages", {
-		data: { title: "Contact" },
-		slug: "contact",
-	});
-	pageIds.push(result.item?.id ?? result.id);
-	contentIds["pages"] = pageIds;
+	return {
+		collections,
+		contentIds: { posts: postIds, pages: pageIds },
+		mediaIds,
+	};
+}
 
-	return { collections, contentIds, mediaIds };
+async function warmUpAdmin(baseUrl: string): Promise<void> {
+	const { chromium } = await import("@playwright/test");
+	const browser = await chromium.launch();
+	try {
+		const page = await browser.newPage();
+		// The second load starts after any optimizer reload from the first, so
+		// its hydration means the dependency set has settled.
+		for (let load = 0; load < 2; load++) {
+			try {
+				await page.goto(`${baseUrl}/_emdash/admin/login`, {
+					waitUntil: "commit",
+					timeout: 120_000,
+				});
+				await page.waitForSelector("astro-island:not([ssr])", { timeout: 120_000 });
+				await page.waitForLoadState("networkidle", { timeout: 60_000 });
+			} catch (error) {
+				// Non-fatal: a cold first admin test can still pass on retry.
+				console.warn(`[pw] Admin warm-up load ${load + 1} failed:`, error);
+			}
+		}
+	} finally {
+		await browser.close();
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -231,7 +326,8 @@ export default async function globalSetup(): Promise<void> {
 
 	// 0. Start mock marketplace server
 	const { startMockMarketplace } = await import("./fixtures/mock-marketplace.js");
-	const marketplaceServer = await startMockMarketplace(MARKETPLACE_PORT);
+	const { server: marketplaceServer, registryFixture } =
+		await startMockMarketplace(MARKETPLACE_PORT);
 	const marketplaceUrl = `http://127.0.0.1:${MARKETPLACE_PORT}`;
 	console.log(`[pw] Mock marketplace ready at ${marketplaceUrl}`);
 
@@ -242,10 +338,20 @@ export default async function globalSetup(): Promise<void> {
 	const workDir = FIXTURE_DIR;
 	const tempDataDir = mkdtempSync(join(tmpdir(), "emdash-pw-"));
 	const dbPath = join(tempDataDir, "test.db");
+	const registryFixturePath = join(tempDataDir, "registry-fixture.json");
+	writeFileSync(registryFixturePath, JSON.stringify(registryFixture));
 
 	const fixtureNodeModules = join(FIXTURE_DIR, "node_modules");
 
 	const baseUrl = `http://localhost:${PORT}`;
+
+	// Cloudflare target: start from fresh miniflare D1/R2 state each run so the
+	// fixture's seed isn't duplicated across runs (the Node target gets this for
+	// free via its per-run temp database).
+	if (!TARGET.usesTempDb) {
+		rmSync(join(FIXTURE_DIR, ".wrangler"), { recursive: true, force: true });
+		rmSync(join(FIXTURE_DIR, ".cloudflare"), { recursive: true, force: true });
+	}
 
 	// 2. Start dev server (with marketplace URL injected via env)
 	const astroBin = join(fixtureNodeModules, ".bin", "astro");
@@ -253,29 +359,42 @@ export default async function globalSetup(): Promise<void> {
 		cwd: workDir,
 		env: {
 			...process.env,
+			// Keep Astro's agent-mode server in this process so teardown owns it.
+			ASTRO_DEV_BACKGROUND: "1",
 			EMDASH_TEST_DB: `file:${dbPath}`,
 			EMDASH_MARKETPLACE_URL: marketplaceUrl,
+			EMDASH_REGISTRY_URL: marketplaceUrl,
+			EMDASH_REGISTRY_FIXTURE: registryFixturePath,
+			EMDASH_ENCRYPTION_KEY: "emdash_enc_v1_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
 		},
 		stdio: "pipe",
 	});
 
+	let serverOutput = "";
+	const appendServerOutput = (data: Buffer) => {
+		const chunk = data.toString();
+		serverOutput = (serverOutput + chunk).slice(-20_000);
+		if (process.env.DEBUG) process.stderr.write(`[pw:${PORT}] ${chunk}`);
+	};
 	server.stdout?.on("data", (data: Buffer) => {
-		if (process.env.DEBUG) process.stderr.write(`[pw:${PORT}] ${data.toString()}`);
+		appendServerOutput(data);
 	});
 	server.stderr?.on("data", (data: Buffer) => {
-		if (process.env.DEBUG) process.stderr.write(`[pw:${PORT}] ${data.toString()}`);
+		appendServerOutput(data);
 	});
 
 	try {
-		// 3. Wait for server
-		console.log("[pw] Waiting for server...");
-		await waitForServer(`${baseUrl}/_emdash/api/setup/dev-bypass`, 60_000);
-
-		// 4. Run setup + create PAT
-		const setupRes = await fetch(`${baseUrl}/_emdash/api/setup/dev-bypass?token=1`);
+		// Dev-bypass token creation is not idempotent: each call drops the named
+		// PAT and mints a new one. Poll the read-only status endpoint first, then
+		// call dev-bypass exactly once.
+		console.log("[pw] Waiting for server + setup...");
+		await waitForOk(`${baseUrl}/_emdash/api/setup/status`, 120_000);
+		const setupRes = await fetch(`${baseUrl}/_emdash/api/setup/dev-bypass?token=1`, {
+			signal: AbortSignal.timeout(120_000),
+		});
 		if (!setupRes.ok) {
 			const body = await setupRes.text().catch(() => "");
-			throw new Error(`Setup bypass failed (${setupRes.status}): ${body}`);
+			throw new Error(`Dev bypass failed (${setupRes.status}): ${body.slice(0, 300)}`);
 		}
 		const setupJson: { data: { user: { id: string }; token?: string } } = await setupRes.json();
 		const setupData = setupJson.data;
@@ -307,6 +426,12 @@ export default async function globalSetup(): Promise<void> {
 			}
 		}
 
+		// 5c. Load the admin in a browser. Its client dependencies are only
+		// discovered when a browser requests them, and the optimizer then forces
+		// a full reload that would otherwise land inside the first admin test.
+		console.log("[pw] Warming up admin...");
+		await warmUpAdmin(baseUrl);
+
 		// 6. Write server info
 		const info = {
 			pid: server.pid!,
@@ -326,6 +451,9 @@ export default async function globalSetup(): Promise<void> {
 	} catch (error) {
 		server.kill("SIGTERM");
 		marketplaceServer.close();
-		throw error;
+		throw new Error(
+			`${error instanceof Error ? error.message : String(error)}\n\nServer output:\n${serverOutput}`,
+			{ cause: error },
+		);
 	}
 }

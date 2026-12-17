@@ -9,6 +9,7 @@ import type { APIRoute } from "astro";
 export const prerender = false;
 
 import { apiError, apiSuccess, handleError } from "#api/error.js";
+import { clearSetupComplete, markSetupComplete } from "#api/setup-state.js";
 import { getAuthMode } from "#auth/mode.js";
 import { loadUserSeed } from "#seed/load.js";
 
@@ -53,6 +54,7 @@ export const GET: APIRoute = async ({ locals }) => {
 
 		// Setup is complete only if flag is set AND users exist
 		if (isComplete && hasUsers) {
+			markSetupComplete();
 			return apiSuccess({
 				needsSetup: false,
 			});
@@ -91,12 +93,15 @@ export const GET: APIRoute = async ({ locals }) => {
 		const authMode = getAuthMode(emdash.config);
 		const useExternalAuth = authMode.type === "external";
 
-		// In external auth mode, setup is complete if flag is set (no users required initially)
+		// In external auth mode (not atproto), setup is complete if flag is set (no users required initially)
 		if (useExternalAuth && isComplete) {
+			markSetupComplete();
 			return apiSuccess({
 				needsSetup: false,
 			});
 		}
+
+		clearSetupComplete();
 
 		// Setup needed - try to load seed file info
 		const seed = await loadUserSeed();
@@ -106,6 +111,8 @@ export const GET: APIRoute = async ({ locals }) => {
 					description: seed.meta?.description || "",
 					collections: seed.collections?.length || 0,
 					hasContent: !!(seed.content && Object.keys(seed.content).length > 0),
+					title: seed.settings?.title,
+					tagline: seed.settings?.tagline,
 				}
 			: null;
 

@@ -8,6 +8,29 @@
  * Import as: `import { apiFetch, parseApiResponse, isRecord } from "emdash/plugin-utils";`
  */
 
+import { getConfiguredOrigin, type SiteUrlConfig } from "./api/public-url.js";
+import type { EmDashHandlers } from "./astro/types.js";
+
+export type PublicPluginApiRouteHandler = EmDashHandlers["handlePublicPluginApiRoute"];
+
+export interface PublicPluginRuntimeLocals {
+	emdash?: {
+		handlePublicPluginApiRoute?: PublicPluginApiRouteHandler;
+		config?: SiteUrlConfig;
+	};
+}
+
+/**
+ * The site's public origin as the operator configured it (`siteUrl`, then
+ * `EMDASH_SITE_URL` or `SITE_URL`), or undefined when none is set. Unlike the
+ * request URL, a visitor cannot choose it.
+ */
+export function getConfiguredSiteOrigin(
+	locals: PublicPluginRuntimeLocals | null | undefined,
+): string | undefined {
+	return getConfiguredOrigin(locals?.emdash?.config);
+}
+
 /**
  * Fetch wrapper that adds the `X-EmDash-Request` CSRF protection header.
  *
@@ -17,17 +40,32 @@
 export function apiFetch(input: string | URL | Request, init?: RequestInit): Promise<Response> {
 	const headers = new Headers(init?.headers);
 	headers.set("X-EmDash-Request", "1");
+	// oxlint-disable-next-line no-restricted-globals -- runs in the browser
 	return fetch(input, { ...init, headers });
 }
 
 /**
- * Parse an API response, unwrapping the `{ data: T }` envelope.
+ * Get the public-only plugin route dispatcher exposed to SSR page components.
  *
- * All plugin API routes return success responses wrapped in `{ data: ... }`
- * by `apiSuccess()`. This helper unwraps that envelope and handles errors.
+ * This intentionally reads `handlePublicPluginApiRoute`, not the raw
+ * `handlePluginApiRoute` used by core's authenticated plugin API route.
+ */
+export function getPublicPluginApiRouteHandler(
+	locals: PublicPluginRuntimeLocals | null | undefined,
+): PublicPluginApiRouteHandler | undefined {
+	const handler = locals?.emdash?.handlePublicPluginApiRoute;
+	return typeof handler === "function" ? handler : undefined;
+}
+
+/**
+ * Parse an API response, unwrapping the `{ success, data: T }` envelope.
+ *
+ * All plugin API routes return success responses wrapped in
+ * `{ success: true, data: ... }` by `apiSuccess()`. This helper unwraps that
+ * envelope and handles errors.
  *
  * On error responses (non-2xx), throws an Error with the server's message
- * (from `{ error: { message } }`) or the fallback message.
+ * (from `{ success: false, error: { message } }`) or the fallback message.
  *
  * @example
  * ```ts
@@ -40,7 +78,7 @@ export async function parseApiResponse<T>(
 	fallbackMessage = "Request failed",
 ): Promise<T> {
 	if (!response.ok) {
-		throw new Error(await getErrorMessage(response, `${fallbackMessage}: ${response.statusText}`));
+		throw new Error(await getErrorMessage(response, fallbackMessage));
 	}
 	const body: { data: T } = await response.json();
 	return body.data;
@@ -49,8 +87,9 @@ export async function parseApiResponse<T>(
 /**
  * Extract the error message from a failed API response.
  *
- * Error responses use the shape `{ error: { code, message } }`. This helper
- * parses that body and returns the message, falling back to the provided default.
+ * Error responses use the shape `{ success: false, error: { code, message } }`.
+ * This helper parses that body and returns the message, falling back to the
+ * provided default.
  * Swallows JSON parse failures gracefully.
  *
  * @example

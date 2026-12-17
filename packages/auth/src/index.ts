@@ -47,6 +47,7 @@ export {
 	clampScopes,
 	type Permission,
 } from "./rbac.js";
+export type { Actor, PermissionResource } from "./rbac.js";
 
 // Tokens
 export {
@@ -64,9 +65,13 @@ export {
 	hashPrefixedToken,
 	// Scopes
 	VALID_SCOPES,
+	TRANSFER_SCOPES,
 	validateScopes,
+	isValidScope,
+	isTransferScope,
 	hasScope,
 	type ApiTokenScope,
+	type TransferScope,
 	// PKCE
 	computeS256Challenge,
 } from "./tokens.js";
@@ -77,9 +82,13 @@ export * from "./passkey/index.js";
 // Magic Link
 export {
 	sendMagicLink,
+	createMagicLinkUrl,
 	verifyMagicLink,
 	MagicLinkError,
+	buildMagicLinkEmail,
 	type MagicLinkConfig,
+	type MagicLinkEmailStrings,
+	type MagicLinkUrlOptions,
 } from "./magic-link/index.js";
 
 // Invite
@@ -88,10 +97,12 @@ export {
 	createInviteToken,
 	validateInvite,
 	completeInvite,
+	buildInviteEmail,
 	InviteError,
 	escapeHtml,
 	type InviteConfig,
 	type InviteTokenResult,
+	type InviteEmailStrings,
 	type EmailSendFn,
 } from "./invite.js";
 
@@ -109,13 +120,23 @@ export {
 export {
 	createAuthorizationUrl,
 	handleOAuthCallback,
+	findOrCreateOAuthUser,
+	acceptInviteViaOAuth,
 	OAuthError,
 	github,
 	google,
+	type CanSelfSignup,
 	type StateStore,
 	type OAuthConsumerConfig,
 } from "./oauth/consumer.js";
-export type { OAuthProvider, OAuthConfig, OAuthProfile, OAuthState } from "./oauth/types.js";
+export { isValidMicrosoftTenant } from "./oauth/providers/microsoft.js";
+export type {
+	OAuthProvider,
+	OAuthConfig,
+	MicrosoftOAuthConfig,
+	OAuthProfile,
+	OAuthState,
+} from "./oauth/types.js";
 
 // Email types (implementations moved to plugin email pipeline)
 export type { EmailAdapter, EmailMessage } from "./types.js";

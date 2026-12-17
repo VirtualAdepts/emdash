@@ -1,156 +1,100 @@
-This file provides guidance to agentic coding tools when working with code in this repository.
+This file provides guidance to agentic coding tools working in this repository.
 
-## Project Status
+For human-facing contributor info (setup, repo layout, PR policy, i18n), see [CONTRIBUTING.md](CONTRIBUTING.md). This file focuses on the patterns and gotchas an agent needs to write correct code.
 
-**Beta, post pre-release.** EmDash is published to npm and in active use, with i18n, RTL, and the plugin system shipped. We're no longer in the scorched-earth pre-release phase -- real users depend on current behavior, so backwards compatibility now matters (see Rules below). All development happens inside this monorepo using `workspace:*` links. See [CONTRIBUTING.md](CONTRIBUTING.md) for the human-readable contributor guide (setup, repo layout, "build your own site" workflow).
+Follow [AI_POLICY.md](AI_POLICY.md) for external actions and project communication. In particular, do not open design PRs, and do not comment on issues, Discussions, or design PRs. On implementation PRs, post only a specifically requested code review or a reply to code review, and sign agent-written comments posted from a human account as the policy requires.
 
-## Repository Structure
+To check the autofix bot's status on an issue or PR, read `https://autofix.emdashcms.com/api/cases?issue=N`, where N is the issue or PR number.
 
-This is a monorepo using pnpm workspaces.
+`.claude/CLAUDE.md` is a symlink to this file. `.agents/skills` and `.claude/skills` are symlinks to `skills/`. Don't try to sync between them.
 
-`CLAUDE.md` is a symlink to `AGENTS.md`. `.opencode/skills` and `.claude/skills` are symlinks to `skills/`. Don't try to sync between them.
-
-- **Root**: Workspace configuration and shared tooling
-- **packages/core**: Main `emdash` package - Astro integration and core APIs
-- **demos/**: Demo applications and examples (`demos/simple/` is the primary dev target)
-- **templates/**: Starter templates (blog, marketing, portfolio, starter, blank) -- contributors copy these into `demos/` to build their own sites
-- **docs/**: Public documentation site (Starlight)
+When writing, revising, or reviewing documentation, load the `writing-emdash-docs` skill. Use it for public docs, READMEs, contributor guidance, technical specifications, release notes and changesets, and skill instructions.
 
 # Rules
 
-**Backwards compatibility matters now.** We're out of pre-release, but pre-1.0. Real installs depend on current behavior, schemas, and API shapes. Breaking changes are allowed in minors, but need an explicit decision, a bump on the affected package, and a changeset that calls the break out clearly. Prefer additive changes: new fields, new routes, new options with sensible defaults. If an old API is obsolete, mark the replacement as preferred and keep the old path working unless there's a reason it can't. Database migrations are forward-only -- never write one that leaves existing content inaccessible. When in doubt, open a Discussion before coding.
+**Backwards compatibility matters.** EmDash is published, in active use, and on 1.x. Prefer additive changes (new fields, new routes, new options with defaults). Breaking changes need an explicit decision, a major version bump, and a changeset that calls the break out clearly. Database migrations are forward-only -- never write one that leaves existing content inaccessible. When the compatibility decision is unclear, propose a Discussion instead of choosing a breaking design.
 
-**TDD for bugs.** Write a failing test -> fix the bug -> verify the test passes. A bug without a reproducing test is not fixed.
+**Regression evidence for bugs.** A fix must demonstrate that it changes the reported behavior. Add a regression test when it can protect meaningful behavior; otherwise report the reproduction and verification. See [Testing](#testing).
 
-**Localize everything user-facing.** All admin UI strings, aria labels, and toast messages go through Lingui. All admin layout uses RTL-safe logical Tailwind classes. See the Localization and RTL sections below.
+**Localize everything user-facing.** All admin UI strings, aria labels, and toast messages go through Lingui. All admin layout uses RTL-safe logical Tailwind classes. See [Localization](#admin-ui-localization-lingui) and [RTL](#admin-ui-rtl-safe-tailwind).
 
-## Contribution Rules (for AI agents and human contributors)
+**Scope discipline.** No drive-by refactors, no bulk lint/type cleanups, no "while I'm here" edits in unrelated files. Report systemic issues separately instead of expanding the current change. See [CONTRIBUTING.md § Contribution Policy](CONTRIBUTING.md#contribution-policy).
 
-Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a PR. Key rules:
+**Protect the logged-out hot path.** Any change that increases the query count of a logged-out route needs explicit justification -- and that includes cold-start or first-request-only queries, not just steady state. See [Performance](#performance-caching-and-query-patterns).
 
-- **You MUST use the PR template.** Every PR must include the PR template with all sections filled out. The template is loaded automatically when you create a PR via the GitHub UI. If you create a PR via the API or CLI, copy the template from `.github/PULL_REQUEST_TEMPLATE.md` into the PR body. **PRs that do not use the template will be closed automatically by CI.**
-- **Features require a prior approved Discussion.** Do not open a feature PR without one. It will be closed. Open a [Discussion](https://github.com/emdash-cms/emdash/discussions/categories/ideas) in the Ideas category first.
-- **Bug fixes and docs** can be PRed directly.
-- **Check every applicable checkbox** in the PR template, including the "I have read CONTRIBUTING.md" box and the AI disclosure box if any part of the code was AI-generated.
-- **Do not make bulk/spray changes** (e.g., "fix all lint warnings", "add types everywhere", "improve error handling across codebase"). If you see a systemic issue, open a Discussion.
-- **Do not touch code outside the scope of your change.** No drive-by refactors, no "while I'm here" improvements, no added comments or logging in unrelated files.
-- **All CI checks must pass.** Typecheck, lint, format, and tests. No exceptions.
+**Comments are for code readers, not reviewers.** Write a comment only when the code can't be made clearer, or to give a non-obvious "why". Never justification, narrative, or issue/PR references. See [Comments](#comments).
 
 ## Workflow
 
-### Before Starting
+Main is kept green. Do not run checks before editing merely to establish a baseline, and do not dismiss validation failures as pre-existing. Before committing code:
 
-1. Run `pnpm --silent lint:json | jq '.diagnostics | length'` and fix any issues. Non-negotiable.
+- Run `pnpm format`.
+- Run `pnpm build` from the repository root. Package-scoped builds are not sufficient because validation resolves declaration output from other workspace packages.
+- Run `pnpm lint:quick` and confirm `pnpm --silent lint:json | jq '.diagnostics | length'` returns zero.
+- Run the tests relevant to the changed behavior.
+- Run `pnpm typecheck` (packages) or `pnpm typecheck:demos` (Astro demos).
 
-### During Work
+If a check fails, make sure the root build is current and rerun it. Treat any remaining failure as introduced by the current work and fix it before committing.
 
-- Run `pnpm --silent lint:quick` after every edit -- takes less than a second. Returns JSON with stderr redirected to /dev/null, so it won't break parsers. Fix any issues immediately.
-- Run `pnpm typecheck` (packages) or `pnpm typecheck:demos` (Astro demos) after each round of edits.
-- Format regularly. pnpm format in the root uses oxfmt with tabs for indentation and is very fast. Don't let formatting pile up.
-- Commit regularly, and always format and quick lint beforehand.
-- Update tasks.md when completing tasks. Write a journal entry when starting or finishing significant work, or if you learn anything interesting or useful that you'd like to remember.
+Before opening a PR: tests pass, lint clean, formatted, changeset added if a published package changed. See [.changeset/README.md](.changeset/README.md).
 
-### Before Committing
+A changeset is user-facing documentation that lands verbatim in a package CHANGELOG. Review its usefulness to someone upgrading, not only its presence and frontmatter. Follow [.changeset/README.md](.changeset/README.md) for the canonical writing and review standard, including proportional detail and migration guidance for default or breaking changes.
 
-You verified linting and types were clean before starting. If they're failing now, your changes caused it -- even if the errors are in files you didn't touch. Don't dismiss failures as "unrelated". Don't assign blame. Just fix them.
+When opening an implementation PR with `gh`/the API, copy `.github/PULL_REQUEST_TEMPLATE.md` into the body and fill every section. When helping prepare a design PR for a human to open, use `.github/PULL_REQUEST_TEMPLATE/design.md` instead. The GitHub UI injects a template automatically but the CLI does not, and PRs missing one are auto-closed. Check the AI assistance disclosure box and name the model. Tick checklist items only for what you actually verified; for test-only/docs/CI PRs, note why changeset, i18n, screenshots, or design links are not applicable.
 
-### Changesets
+Issues that refer to the interface must include a screenshot that shows the reported state. PRs that change the UI must include before-and-after screenshots of every screen they affect; for a new screen, the after state is enough. Keep the behavior described in text and give every image useful alt text.
 
-If your change affects a published package's behavior, add a changeset. Without one, the change won't trigger a package release.
+Lay out screenshots as [CONTRIBUTING.md § Interface screenshots](CONTRIBUTING.md#interface-screenshots) shows: each pair side by side in a two-column table, cropped to the changed area, at the same viewport and with the same content, and extra states such as Arabic in a collapsed `<details>` block.
+
+Agents can attach local images with GitHub CLI 2.99.0 or later. The `--attach` flag is repeatable on `gh issue create|edit|comment` and `gh pr create|edit|comment`. For example:
 
 ```bash
-pnpm changeset --empty
+gh issue create --body-file /tmp/emdash-issue.md \
+	--attach './interface-error.png#The settings screen showing the validation error'
+
+gh pr create --body-file /tmp/emdash-pr.md \
+	--attach './before.png#Settings screen before the change' \
+	--attach './after.png#Settings screen after the change'
 ```
 
-This creates a blank changeset file in `.changeset/`. Edit it to add the affected package(s), bump type, and description:
+To place an image at a specific point in the body, add `![descriptive alt text](./after.png)` to the body file and pass `--attach ./after.png`; `gh` replaces the local path with the uploaded asset URL. An attachment that is not referenced in the body is appended. CLI `--attach` uploads require repository write access. See [CONTRIBUTING.md § Interface screenshots](CONTRIBUTING.md#interface-screenshots).
 
-```markdown
----
-"emdash": patch
----
+## Architecture
 
-Fixes CLI `--json` flag so JSON output is clean.
-```
-
-Start descriptions with a present-tense verb (Adds, Fixes, Updates, Removes, Refactors). Focus on what changes for the user, not implementation details.
-
-Skip changesets for docs-only, test-only, CI, or demo/template changes.
-
-See [CONTRIBUTING.md § Changesets](CONTRIBUTING.md#changesets) for full guidance and examples.
-
-### PR Flow
-
-1. All tests pass: `pnpm test`
-2. Full lint suite clean: `pnpm --silent lint:json | jq '.diagnostics | length'`. Returns JSON with stderr piped to /dev/null, so it won't break parsers. Fix any issues.
-3. Format with `pnpm format` (oxfmt with tabs for indentation, configured in `.prettierrc`).
-4. Add a changeset if the change affects a published package: `pnpm changeset`.
-5. Open the PR with the `pr` skill. Fill out every section of the PR template. Check the AI disclosure box.
-
-## Architecture Overview
-
-EmDash is an Astro-native CMS
-
-### Core Architecture
+EmDash is an Astro-native CMS that deploys to Cloudflare Workers or Node.js. The database is SQLite, libSQL, or PostgreSQL on Node.js, and D1 or PostgreSQL via Hyperdrive on Workers. Media storage is an R2 binding on Workers, and S3-compatible storage or the local filesystem on Node.js.
 
 - **Schema in the database.** `_emdash_collections` and `_emdash_fields` are the source of truth. Each collection gets a real SQL table (`ec_posts`, `ec_products`) with typed columns -- not EAV.
-- **Middleware chain** (in order): runtime init -> setup check -> auth -> request context (ALS). Auth middleware handles authentication; individual routes handle authorization.
-- **Handler layer** (`api/handlers/*.ts`) -- Business logic returns `ApiResponse<T>` (`{ success, data?, error? }`). Route files are thin wrappers that parse input, call handlers, and format responses.
-- **Storage abstraction** -- `Storage` interface with `upload/download/delete/exists/list/getSignedUploadUrl`. Implementations: `LocalStorage` (dev), `S3Storage` (R2/AWS). Access via `emdash.storage` from locals.
+- **Middleware chain:** runtime init -> setup check -> auth -> request context (ALS). Auth middleware checks authentication only; routes check authorization.
+- **Handler layer** (`packages/core/src/api/handlers/*.ts`) holds business logic and returns `ApiResult<T>` (`{ success: true, data } | { success: false, error: { code, message, details? } }`). Route files are thin wrappers.
+- **Storage abstraction:** `Storage` interface with `upload/download/delete/exists/list/getSignedUploadUrl/getPublicUrl`. `LocalStorage` for a local directory, `S3Storage` for S3-compatible services (including R2's S3 API), `R2Storage` (in `@emdash-cms/cloudflare`) for R2 bindings. Access via `emdash.storage` from locals.
 
-### Known Quality Patterns
+Key files:
 
-**Index discipline.** Every content table gets indexes on: `status`, `slug`, `created_at`, `deleted_at`, `scheduled_at` (partial -- `WHERE scheduled_at IS NOT NULL`), `live_revision_id`, `draft_revision_id`, `author_id`, `primary_byline_id`, `updated_at`, `locale`, `translation_group`. Foreign key columns always get an index. Naming: `idx_{table}_{column}` for single-column, `idx_{table}_{purpose}` for multi-column.
+| File                                              | Purpose                                               |
+| ------------------------------------------------- | ----------------------------------------------------- |
+| `packages/core/src/emdash-runtime.ts`             | Central runtime; orchestrates DB, plugins, storage    |
+| `packages/core/src/schema/registry.ts`            | Manages `ec_*` table creation/modification            |
+| `packages/core/src/database/migrations/runner.ts` | StaticMigrationProvider; register new migrations here |
+| `packages/core/src/plugins/manager.ts`            | Loads and orchestrates plugins                        |
 
-**API envelope consistency.** Handlers return `ApiResponse<T>` wrapping data in `{ success, data }`. List endpoints return `{ items, nextCursor? }` inside `data`. The admin client's `parseApiResponse` unwraps `body.data`. Be aware of this layering when adding new endpoints.
+# Code Patterns
 
-## Commands
+## Database: Never Interpolate Into SQL
 
-### Root-level commands (run from repository root):
-
-- `pnpm build` - Build all packages
-- `pnpm test` - Run tests for all packages
-- `pnpm check` - Run type checking and linting for all packages
-- `pnpm format` - Format code using oxfmt
-
-### Package-level commands (run within individual packages):
-
-- `pnpm build` - Build the package using tsdown (ESM + DTS output)
-- `pnpm dev` - Watch mode for development
-- `pnpm test` - Run vitest tests
-- `pnpm check` - Run publint and @arethetypeswrong/cli checks
-
-## Key Files
-
-| File                                | Purpose                                               |
-| ----------------------------------- | ----------------------------------------------------- |
-| `src/live.config.ts`                | Collection schemas + admin config (user's site)       |
-| `src/emdash-runtime.ts`             | Central runtime; orchestrates DB, plugins, storage    |
-| `src/schema/registry.ts`            | Manages `ec_*` table creation/modification            |
-| `src/database/migrations/runner.ts` | StaticMigrationProvider; register new migrations here |
-| `src/plugins/manager.ts`            | Loads and orchestrates trusted plugins                |
-
-## Code Patterns
-
-### Database: Never Interpolate Into SQL
-
-Kysely is the query builder. Use it properly:
+Kysely is the query builder.
 
 - **Never** use `sql.raw()` with string interpolation or template literals containing variables.
-- **Never** build SQL strings with `+` or backtick interpolation and pass them to `sql.raw()`.
-- For **values**, use Kysely's `sql` tagged template: `` sql`SELECT * FROM t WHERE id = ${id}` `` -- interpolated values are automatically parameterized.
-- For **identifiers** (table/column names), use `sql.ref()` which quotes them safely.
-- If you absolutely must use `sql.raw()` for dynamic identifiers, validate them first with `validateIdentifier()` from `database/validate.ts` which asserts `/^[a-z][a-z0-9_]*$/`.
-- The `json_extract(data, '$.${field}')` pattern is particularly dangerous -- always validate `field` before interpolation.
+- For **values**, use Kysely's `sql` tagged template -- interpolated values are automatically parameterized.
+- For **identifiers** (table/column names), use `sql.ref()`.
+- If you must use `sql.raw()` for dynamic identifiers, validate with `validateIdentifier()` from `database/validate.ts` first (asserts `/^[a-z][a-z0-9_]*$/`).
+- The `json_extract(data, '$.${field}')` pattern is particularly dangerous -- always validate `field`.
 
 ```typescript
-// WRONG -- SQL injection via string interpolation
+// WRONG -- SQL injection
 const query = `SELECT * FROM ${table} WHERE name = '${name}'`;
 await sql.raw(query).execute(db);
 
-// WRONG -- field name interpolated into sql.raw()
-return sql.raw(`json_extract(data, '$.${field}')`);
-
-// RIGHT -- parameterized value
+// RIGHT -- parameterized value, safe identifier
 await sql`SELECT * FROM ${sql.ref(table)} WHERE name = ${name}`.execute(db);
 
 // RIGHT -- validated identifier in raw SQL
@@ -158,464 +102,336 @@ validateIdentifier(field);
 return sql.raw(`json_extract(data, '$.${field}')`);
 ```
 
-### API Routes: Use Shared Utilities
+## API Routes
 
-All API routes under `astro/routes/api/` must follow these patterns:
+Routes live in `packages/core/src/astro/routes/api/`. Conventions:
 
-**Error responses** -- use `apiError()` from `api/error.ts`:
+- Every route file starts with `export const prerender = false;`.
+- Named exports: `export const GET: APIRoute`, etc. Destructure from the Astro context.
+- Access runtime via `const { emdash } = locals;`, user via `locals.user`.
+- File structure mirrors URLs: `content/[collection]/index.ts` for list/create, `[id].ts` for get/update/delete, sub-actions as siblings.
+- **Never** add GET handlers for state-changing operations.
 
-```typescript
-// WRONG -- inline JSON.stringify with ad-hoc shape
-return new Response(JSON.stringify({ error: "Not found" }), { status: 404 });
+Use the shared utilities -- don't roll your own:
 
-// RIGHT -- consistent shape: { error: { code, message } }
-return apiError("NOT_FOUND", "Content not found", 404);
-```
+| Need            | Use                                                                                      |
+| --------------- | ---------------------------------------------------------------------------------------- |
+| Error response  | `apiError(code, message, status)` from `#api/error.js`                                   |
+| Catch block     | `handleError(error, message, code)` -- never expose `error.message` to clients           |
+| Body validation | `parseBody(request, zodSchema)` from `#api/parse.js` -- never `as` cast `request.json()` |
+| Unwrap handler  | `unwrapResult(result)` -- maps error codes to HTTP statuses automatically                |
+| Init check      | `if (!emdash) return apiError("NOT_CONFIGURED", "EmDash is not initialized", 500);`      |
 
-**Catch blocks** -- use `handleError()`, never expose `error.message` to clients:
+The error helper is `mapErrorStatus`, not `mapErrorToStatus`.
 
-```typescript
-// WRONG -- leaks internal error details
-catch (error) {
-  return new Response(JSON.stringify({
-    error: error instanceof Error ? error.message : "Unknown error"
-  }), { status: 500 });
-}
+### Authorization
 
-// RIGHT -- logs internally, returns generic message
-catch (error) {
-  return handleError(error, "Failed to update content", "CONTENT_UPDATE_ERROR");
-}
-```
-
-**Input validation** -- use `parseBody()` / `parseQuery()` from `api/parse.ts`, never use `as` casts on `request.json()`:
+Every state-changing route must check authorization. Authorization is permission-based, not role-based -- the `Permissions` map in `packages/auth/src/rbac.ts` is authoritative. Never invent permission strings in route files; add them to `rbac.ts` with a sensible minimum role.
 
 ```typescript
-// WRONG -- no runtime validation, malformed input reaches the database
-const body = (await request.json()) as CreateContentInput;
+import { requirePerm, requireOwnerPerm } from "#api/authorize.js";
 
-// RIGHT -- Zod validation, returns 400 on failure
-const body = await parseBody(request, createContentSchema);
+// Any-actor capability (settings, schema)
+const denied = requirePerm(user, "schema:manage");
+if (denied) return denied;
+
+// Ownership-aware (authors edit their own; editors edit anyone's)
+const denied = requireOwnerPerm(user, post.authorId, "content:edit_own", "content:edit_any");
+if (denied) return denied;
 ```
 
-**Initialization checks** -- use a consistent message:
+Both helpers return `null` on success or a `Response` (401/403) to return directly.
 
-```typescript
-if (!emdash) return apiError("NOT_CONFIGURED", "EmDash is not initialized", 500);
-```
+### CSRF
 
-**Handler results** -- when using the handler layer (`api/handlers/*.ts`), always unwrap consistently:
-
-```typescript
-const result = await handler.handleContentGet(collection, id);
-if (!result.success) {
-	return apiError(result.error.code, result.error.message, mapErrorToStatus(result.error.code));
-}
-return Response.json(result.data);
-```
-
-### API Routes: Authorization
-
-Every route that modifies state must check authorization. The auth middleware only checks authentication (is the user logged in); individual routes must check roles:
-
-```typescript
-import { requireRole, Role } from "../../auth/permissions.js";
-
-// At the top of any state-changing handler:
-const roleError = requireRole(user, Role.EDITOR);
-if (roleError) return roleError;
-```
-
-Minimum roles:
-
-- **ADMIN**: settings, schema, plugins, user management, imports, search rebuild
-- **EDITOR**: all content CRUD, media, taxonomies, menus, widgets, publish/unpublish
-- **AUTHOR**: own content CRUD, media upload
-- **CONTRIBUTOR**: own content create/edit (no publish), media upload
-
-### API Routes: CSRF Protection
-
-All state-changing endpoints (POST/PUT/DELETE) require the `X-EmDash-Request: 1` header, enforced by auth middleware. The admin UI and visual editing client send this header automatically. Do not add GET handlers for state-changing operations.
+All state-changing endpoints require the `X-EmDash-Request: 1` header, enforced by auth middleware. The admin UI and visual editing client send it automatically.
 
 ### Pagination
 
-All list endpoints must use cursor-based pagination with a consistent shape:
+List endpoints return `{ items, nextCursor? }` -- never a bare array. Use `encodeCursor(orderValue, id)` / `decodeCursor(cursor)`. Default limit 50, max 100, always clamp. The repository-level shape is `FindManyResult<T>`.
+
+### URL/Redirect handling
+
+When accepting redirect URLs from query params or bodies: require leading `/`, reject `//`, HTML-escape before interpolation, prefer `Response.redirect()` over `<meta http-equiv="refresh">`.
+
+## Handler Layer
+
+Handlers in `api/handlers/*.ts` are standalone async functions, not class methods.
+
+- First parameter is always `db: Kysely<Database>`, followed by route-specific params.
+- Return `ApiResult<T>`.
+- Wrap the body in try/catch. Errors return `{ success: false, error: { code, message } }`.
+- Error codes are `SCREAMING_SNAKE_CASE` (`NOT_FOUND`, `VALIDATION_ERROR`, `CONTENT_CREATE_ERROR`).
+
+## Migrations
+
+Migrations live in `packages/core/src/database/migrations/`.
+
+- **Naming:** `NNN_descriptive_name.ts`, zero-padded.
+- **Exports:** `up(db: Kysely<unknown>)` and `down(db: Kysely<unknown>)`.
+- **System tables:** Kysely schema builder.
+- **Dynamic content tables (`ec_*`):** `sql` tagged templates with `sql.ref()` for identifiers.
+- **Column types:** SQLite -- `text`, `integer`, `real`, `blob`. Booleans are `integer` defaulting to 0. Timestamps are `text`; a default uses `currentTimestamp(db)` from `database/dialect-helpers.ts`, which emits the SQLite or PostgreSQL expression. IDs are `text` primary keys (ULIDs from `ulidx`).
+- **Registration:** Migrations are statically imported in `runner.ts` and added to `StaticMigrationProvider`. Not auto-discovered (Workers bundler compatibility). When adding: create the file, add a static import in `runner.ts`, add it to `getMigrations()`.
+- **Multi-table migrations:** When altering all content tables, query `_emdash_collections` and loop. See `013_scheduled_publishing.ts`.
+
+Published migrations are immutable. Never edit or reorder one that has shipped; add the next monotonically increasing, zero-padded migration as a correction. Write `up` so it can restart after any completed statement, especially on D1 where a lost response can leave an ambiguous outcome.
+
+Preserve expand/deploy/contract compatibility: old application code must tolerate the expanded schema during a rolling deploy, and new code must tolerate incomplete backfills. When a migration changes existing `ec_*` tables, update `SchemaRegistry` so newly created tables receive the same shape. Use parameterized Kysely SQL, validated identifiers, bounded batches, portable dialect behavior, and the repository's index conventions.
+
+Test representative upgrades from existing data, retry after partial completion, test every supported dialect, and test with realistically large data shapes. Add a user-facing changeset for each affected published package.
+
+## Indexes
+
+`SchemaRegistry.createContentTable()` in `schema/registry.ts` defines the indexes every content table gets: single-column indexes on `slug`, `locale`, `author_id`, `primary_byline_id`, `live_revision_id`, and `draft_revision_id`; composites led by `deleted_at` for status filters and list ordering; `(translation_group, locale)` and `(deleted_at, translation_group, locale)`; a partial unique index on `(translation_group, lower(locale))` (`WHERE deleted_at IS NULL AND translation_group IS NOT NULL`), so a translation group has at most one non-deleted row per locale, ignoring case; and the partial `(deleted_at, scheduled_at)` index (`WHERE scheduled_at IS NOT NULL`). When a migration adds an index to existing content tables, `createContentTable()` creates it under the same name. Foreign key columns always get an index.
+
+Naming: `idx_{table}_{column}` for single-column, `idx_{table}_{purpose}` for multi-column.
+
+## Content Tables
+
+Managed by `SchemaRegistry` in `schema/registry.ts`:
+
+- **Names:** `ec_{collection_slug}`. System tables: `_emdash_{name}`.
+- **Slugs:** `/^[a-z][a-z0-9_]*$/`, max 63 chars, checked against `RESERVED_COLLECTION_SLUGS` / `RESERVED_FIELD_SLUGS`.
+- **Standard columns:** `id`, `slug`, `status`, `author_id`, `primary_byline_id`, `created_at`, `updated_at`, `published_at`, `scheduled_at`, `deleted_at`, `version`, `live_revision_id`, `draft_revision_id`, `locale`, `translation_group`. Field columns added via `ALTER TABLE`.
+- **Field type -> column mapping:** `FIELD_TYPE_TO_COLUMN` in `schema/types.ts`. Most string-shaped types -> TEXT; number -> REAL; integer/boolean -> INTEGER; portableText/json/multiSelect -> JSON.
+- **Orphan discovery:** `discoverOrphanedTables()` finds `ec_*` tables without a matching `_emdash_collections` row.
+
+## Content Localization
+
+Content tables use a row-per-locale model (migration `019_i18n.ts`):
+
+- Every `ec_*` table has `locale` (defaults to `'en'`) and `translation_group` (ULID shared across translations).
+- Slug uniqueness is `UNIQUE(slug, locale)`, not global.
+- Any new query against a content table must filter by `locale` -- forgetting this is a correctness bug.
+- Fetch all translations via `GET /_emdash/api/content/{collection}/{id}/translations`.
+
+When adding content-table features, ask: per-locale (display fields) or per-translation-group (anything identifying "the same thing" across languages)?
+
+## Performance: Caching and Query Patterns
+
+On D1, EmDash can use the Sessions API (`session: "auto"`; the default is `"disabled"`). With sessions on, anonymous reads go to the nearest replica; writes and authenticated reads route to the primary. Every round-trip matters.
+
+**The logged-out hot path only ratchets down.** Anonymous page renders are what visitors actually hit; their query count is the product's performance envelope. Any change that adds a query to a logged-out route needs a _really_ good reason -- including queries that only run on cold start or first request. Before accepting a new round-trip, look for a way to piggyback on an existing query, batch, defer with `after()`, or cache.
+
+**Wrap query helpers in `requestCached`.** Per-request cache (`src/request-cache.ts`) dedupes identical calls within a render. If a helper takes stable args (slug, key, id) and may be called from multiple components, wrap it. The cache key must include every argument that changes the result. The promise is cached, so concurrent callers share the in-flight query.
 
 ```typescript
-// Return type for all list queries
-interface FindManyResult<T> {
-	items: T[];
-	nextCursor?: string;
+export function getSiteSetting(key: string) {
+	return requestCached(`siteSetting:${key}`, async () => {
+		const db = await getDb();
+		return ...;
+	});
 }
 ```
 
-- Use `encodeCursor(orderValue, id)` / `decodeCursor(cursor)` utilities.
-- Default limit: 50. Maximum limit: 100. Always clamp.
-- The response array key is always `items` (not `results`, not a bare array).
-- Never return a bare array from a list endpoint -- always wrap in `{ items, nextCursor? }`.
+**Module-scope singletons must live on `globalThis`.** Vite duplicates modules across SSR chunks; a plain `let cache = null` becomes two variables. Use a `Symbol.for` key on `globalThis`. See `packages/core/src/settings/index.ts` (versioned) and `packages/core/src/request-context.ts` / `request-cache.ts` (per-request).
 
-### Adding Database Tables or Columns
+**Prefer the batch query to a "has any" probe.** Don't add a `SELECT id FROM foo LIMIT 1` to skip work on empty sites -- on live sites you pay the extra query every request for no gain. Handle missing tables with `isMissingTableError`. The exception is a probe folded into a query the request already runs (an uncorrelated scalar subquery in an existing select list): that adds zero round trips, so it's fine when an empty table lets the request skip follow-up queries entirely.
 
-When creating tables or adding columns queried in WHERE or ORDER BY clauses, add indexes. Check existing patterns in `database/migrations/` and `schema/registry.ts`. Foreign key columns should always have an index.
-
-Index naming: `idx_{table}_{column}` for single-column, `idx_{table}_{purpose}` for multi-column. Content tables get standard indexes on `status`, `slug`, `created_at`, `deleted_at`, `author_id`, and all foreign key columns.
-
-### Migrations
-
-Migrations live in `packages/core/src/database/migrations/`. Conventions:
-
-- **Naming:** `NNN_descriptive_name.ts` -- zero-padded 3-digit sequential number.
-- **Exports:** Each migration exports `up(db: Kysely<unknown>)` and `down(db: Kysely<unknown>)`.
-- **System tables** use Kysely's schema builder (`db.schema.createTable(...)`).
-- **Dynamic content tables** (`ec_*`) use `sql` tagged templates with `sql.ref()` for identifiers.
-- **Column types:** SQLite types -- `"text"`, `"integer"`, `"real"`, `"blob"`. Booleans are `"integer"` with `defaultTo(0)`. Timestamps are `"text"` with ``defaultTo(sql`(datetime('now'))`)``. IDs are `"text"` primary keys (ULIDs from `ulidx`).
-- **Index naming:** `idx_{table}_{column}` for single-column, `idx_{table}_{purpose}` for multi-column.
-- **Foreign keys** must always have an accompanying index.
-- **Registration:** Migrations are statically imported in `database/runner.ts` and added to the `StaticMigrationProvider`. They are NOT auto-discovered -- this is required for Workers bundler compatibility. When adding a migration: (1) create the file, (2) add a static import in `runner.ts`, (3) add it to `getMigrations()`.
-- **Multi-table migrations:** When altering all content tables, query `_emdash_collections` to discover `ec_*` tables and loop. See `013_scheduled_publishing.ts` for the pattern.
-
-### API Route Structure
-
-Route files live in `packages/core/src/astro/routes/api/`. Conventions:
-
-- Every route file starts with `export const prerender = false;`.
-- Handlers are named exports: `export const GET: APIRoute`, `export const POST: APIRoute`, etc.
-- Handlers destructure from the Astro context: `({ params, request, url, locals })`.
-- Access the CMS runtime via `const { emdash } = locals;`.
-- Access the user via `const user = (locals as { user?: User }).user;`.
-- URL structure mirrors file structure: `content/[collection]/index.ts` for list/create, `content/[collection]/[id].ts` for get/update/delete, with sub-actions as siblings: `[id]/publish.ts`, `[id]/schedule.ts`.
-- **Never** add GET handlers for state-changing operations.
-
-### Handler Layer
-
-Handlers in `api/handlers/*.ts` contain business logic. Routes should be thin wrappers.
-
-- Handlers are standalone async functions (not class methods).
-- First parameter is always `db: Kysely<Database>`, followed by route-specific params.
-- Always return `ApiResponse<T>` -- the `{ success, data?, error? }` discriminated union from `api/types.ts`.
-- Entire body wrapped in try/catch. Errors return `{ success: false, error: { code, message } }`.
-- Error codes are `SCREAMING_SNAKE_CASE`: `NOT_FOUND`, `VALIDATION_ERROR`, `CONTENT_CREATE_ERROR`, etc.
-
-### Admin UI: Use Kumo Components
-
-The admin UI is built on [Kumo](https://github.com/cloudflare/kumo) (Cloudflare's design system). Use Kumo components for all standard UI elements -- never roll your own buttons, inputs, dialogs, selects, etc. This gives us consistent styling, dark mode, accessibility, and RTL support for free.
-
-**Look up component docs from the CLI** -- don't guess at props:
-
-```bash
-npx @cloudflare/kumo doc Button    # docs for a specific component
-npx @cloudflare/kumo ls            # list all available components
-npx @cloudflare/kumo docs          # docs for everything
-```
-
-Key components (all from `@cloudflare/kumo`):
-
-- **`Button`** -- all clickable actions. Supports `variant`, `size`, `icon`, and `loading`.
-- **`LinkButton`** -- anchor styled as a button. Use for navigation, never `<a>` with manual styling. Supports `external` prop for new-tab links.
-- **`Dialog`** -- all modals. Use `ConfirmDialog` (ours) for simple confirm/cancel flows.
-- **`Input`**, **`InputArea`**, **`Select`**, **`Checkbox`**, **`Switch`** -- form controls.
-- **`Toast`** / **`Toasty`** -- notifications.
-- **`Loader`** -- loading spinners.
-- **`Badge`** -- status labels, counts.
-- **`Popover`**, **`Dropdown`**, **`Tooltip`** -- overlays.
-- **`CommandPalette`** -- the admin command palette.
-- **`Label`** -- form labels (pairs with inputs).
+**Defer bookkeeping with `after(fn)`.** Maintenance writes don't need to block TTFB. `after()` uses workerd's `waitUntil` when available, fire-and-forgets on Node. Wrap your function body in try/catch with a module-specific log prefix.
 
 ```typescript
-import { Button, LinkButton, Loader } from "@cloudflare/kumo";
+import { after } from "emdash";
 
-// loading prop -- shows spinner and disables interaction automatically
-<Button variant="primary" loading={mutation.isPending}>
-	{t`Save`}
-</Button>
-
-// icon prop with conditional Loader -- use when the icon itself changes per state
-// (e.g. different icons for idle/pending/done -- see SaveButton.tsx for the full pattern)
-<Button
-	variant={isSaved ? "secondary" : "primary"}
-	icon={isSaving ? <Loader size="sm" /> : isSaved ? <Check /> : <FloppyDisk />}
-	disabled={isSaving || isSaved}
-	aria-busy={isSaving}
->
-	{isSaving ? t`Saving...` : isSaved ? t`Saved` : t`Save`}
-</Button>
-
-// icon prop -- pass a Phosphor icon component or React element
-<Button variant="secondary" icon={PlusIcon}>{t`Add item`}</Button>
-
-// icon-only buttons require shape + aria-label
-<Button shape="square" icon={TrashIcon} aria-label={t`Delete`} variant="ghost" />
-
-// LinkButton for navigation -- never use <a> with manual button classes
-<LinkButton href="/_emdash/admin" variant="ghost" icon={HouseIcon}>
-	{t`Dashboard`}
-</LinkButton>
-
-// external links open in new tab with rel="noopener noreferrer"
-<LinkButton href="https://docs.example.com" external>{t`Docs`}</LinkButton>
+after(async () => {
+	try {
+		await recoverStaleLocks();
+	} catch (error) {
+		console.error("[cron] recovery failed:", error);
+	}
+});
 ```
 
-**Styling rules:**
+**One query beats two.** Use `LEFT JOIN` for parent+children. Batch with `WHERE id IN (...)`, chunked at `SQL_BATCH_SIZE` (from `utils/chunks.ts`) for D1's bind-parameter limit.
 
-- **Use semantic color tokens**, not raw Tailwind colors. `bg-kumo-brand` not `bg-blue-500`. `text-kumo-subtle` not `text-gray-500`. The full token list is in the Kumo styles.
-- **Never use `dark:` prefixes.** Kumo's semantic tokens use CSS `light-dark()` to handle dark mode automatically. If you're writing `dark:bg-something`, you're bypassing the design system.
-- Don't reach for raw HTML elements or Tailwind-only solutions when a Kumo component exists. If you need a button, use `Button`. If you need a link that looks like a button, use `LinkButton`. If you need `buttonVariants()` classes on a non-button element, import `buttonVariants` from `@cloudflare/kumo`.
+**Query-count snapshots.** `pnpm query-counts` (see `scripts/query-counts.mjs`) records per-route query counts in `scripts/query-counts.snapshot.{sqlite,d1}.json`. CI auto-updates on PRs -- review the diff. Prefer fewer round trips; justify increases against the behavior they enable. An increase on a logged-out route is presumed wrong: the snapshot diff makes it visible, it does not make it acceptable.
 
-### Admin UI: Localization (Lingui)
+# Admin UI
 
-Every user-facing string in the admin UI goes through Lingui. No hard-coded English literals in JSX, attributes, or TypeScript strings that end up in the DOM.
+The admin (`packages/admin`) is a React SPA mounted under `/_emdash/admin/*`.
 
-- Catalogs live in `packages/admin/src/locales/{locale}/messages.po`. English is the source.
-- Enabled locales are defined in `packages/admin/src/locales/locales.ts`.
-- After adding or changing strings, run `pnpm locale:extract` then `pnpm locale:compile`. CI fails if catalogs are stale.
-- Set `EMDASH_PSEUDO_LOCALE=1` in dev to render pseudo-localized text -- any untranslated English leaking through is immediately visible.
+## Kumo Components
+
+Built on [Kumo](https://github.com/cloudflare/kumo) (Cloudflare's design system). Never roll your own buttons, inputs, dialogs, etc. -- use Kumo so shared styling, dark-mode behavior, accessibility, and RTL support stay consistent.
+
+Look up docs from the CLI:
+
+```bash
+npx @cloudflare/kumo doc Button   # specific component
+npx @cloudflare/kumo ls           # list all
+```
+
+Common imports: `Button`, `LinkButton`, `Dialog`, `Input`, `InputArea`, `Select`, `Checkbox`, `Switch`, `Loader`, `Badge`, `Toast`/`Toasty`, `Popover`, `Dropdown`, `Tooltip`, `Label`, `CommandPalette`.
+
+### Buttons and links
+
+| Need                                      | Component                        |
+| ----------------------------------------- | -------------------------------- |
+| In-place action                           | `Button`                         |
+| External link styled as a button          | `LinkButton href="..." external` |
+| Internal router-aware link as a button    | `RouterLinkButton to="..."`      |
+| Non-button element needing button classes | `buttonVariants(...)`            |
+
+`RouterLinkButton` wraps TanStack Router's `<Link>` with Kumo button classes. Never write `<Link><Button>...</Button></Link>` (invalid `<a><button>` HTML). Never hand-roll button styling on an `<a>`.
+
+### Styling rules
+
+- Use semantic tokens (`bg-kumo-brand`, `text-kumo-subtle`). Never raw Tailwind colors.
+- Never use `dark:` prefixes. Kumo's tokens use CSS `light-dark()`.
+- Never duplicate component styles. If you're writing `bg-kumo-brand text-white rounded-md px-3 py-2` on a `<button>`, use Kumo's `Button` instead.
+
+### Dialogs and errors
+
+- `ConfirmDialog` (in `components/`) for confirm/cancel modals. Pass `mutation.error` directly -- don't manage error state manually.
+- `DialogError` + `getMutationError()` for inline errors in form dialogs.
+- Admin API client functions use `throwResponseError()` from `lib/api/client.ts` to surface server messages -- never `throw new Error("Failed to X")` and lose the body.
+
+## Admin UI: Localization (Lingui)
+
+Every user-facing string goes through Lingui. No hard-coded English in JSX, attributes, or strings that end up in the DOM.
+
+- Catalogs: `packages/admin/src/locales/{locale}/messages.po`. English is source.
+- Enabled locales: `packages/admin/src/locales/locales.ts`.
+- **Don't include `messages.po` changes in non-translation PRs.** A workflow runs `pnpm locale:extract` on merge to `main`. Including extracted catalog updates in feature PRs creates merge churn -- revert before opening.
+- Set `EMDASH_PSEUDO_LOCALE=1` in dev to render pseudo-localized text and spot untranslated leaks.
 
 ```typescript
 import { useLingui } from "@lingui/react/macro";
 import { Trans } from "@lingui/react/macro";
 
-// Simple strings -- tagged template
 function DeleteButton() {
 	const { t } = useLingui();
-	return (
-		<button type="button" aria-label={t`Delete post`}>
-			{t`Delete`}
-		</button>
-	);
+	return <button aria-label={t`Delete post`}>{t`Delete`}</button>;
 }
 
-// JSX with interpolation or nested components -- <Trans> macro
-<Trans>
-	Published by <strong>{authorName}</strong> on {formattedDate}
-</Trans>;
+// JSX with nested components
+<Trans>Published by <strong>{authorName}</strong> on {formattedDate}</Trans>
 
-// Pluralization -- use plural macro
+// Pluralization
 import { plural } from "@lingui/core/macro";
 const label = plural(count, { one: "# item", other: "# items" });
 
-// Module-scope constants -- use msg`` descriptors, resolve with t() inside component
-import type { MessageDescriptor } from "@lingui/core";
+// Module-scope constants: msg`` descriptors, resolved with t() in the component
 import { msg } from "@lingui/core/macro";
+import type { MessageDescriptor } from "@lingui/core";
 
-interface BlockTransform {
-	id: string;
-	label: MessageDescriptor;
-}
-
-const blockTransforms: BlockTransform[] = [
+const transforms: { id: string; label: MessageDescriptor }[] = [
 	{ id: "paragraph", label: msg`Paragraph` },
-	{ id: "heading1", label: msg`Heading 1` },
 ];
-
-function BlockMenu() {
-	const { t } = useLingui();
-	return blockTransforms.map((b) => <span key={b.id}>{t(b.label)}</span>);
-}
+// ...inside component: t(transforms[0].label)
 ```
 
-Common mistakes to avoid:
+Common mistakes:
 
-- **Bare string literals in JSX**: `<button>Save</button>` -- must be `<button>{t\`Save\`}</button>`or`<button><Trans>Save</Trans></button>`.
-- **Unwrapped aria labels, titles, placeholders, alt text**: these are user-facing too. `aria-label="Close"` -> ``aria-label={t`Close`}``.
-- **Concatenating translated pieces**: ``t`Hello ` + name`` breaks word order in other languages. Use `` t`Hello ${name}` `` or `<Trans>`.
-- **Calling `t` at module scope**: the locale isn't bound yet. Use `msg` to create a `MessageDescriptor`, then resolve it with `t(descriptor)` inside the component. Type the constant as `MessageDescriptor` (from `@lingui/core`).
-- **Reusing the same key for different meanings**: give them distinct messages or use context.
+- Bare string literals in JSX, unwrapped aria/title/placeholder/alt attributes.
+- Concatenating translated pieces (`` t`Hello ` + name``) -- breaks word order. Use `` t`Hello ${name}` `` or `<Trans>`.
+- Calling `t` at module scope -- locale isn't bound. Use `msg` + `t(descriptor)` inside a component.
 
-Server-side (API error messages): still English-only for now. Keep error codes stable (`SCREAMING_SNAKE_CASE`) -- the admin UI maps codes to localized messages client-side.
+Server-side error messages are English-only for now. Keep error codes stable (`SCREAMING_SNAKE_CASE`); the admin maps codes to localized messages client-side.
 
-### Admin UI: RTL-safe Tailwind
+## Admin UI: RTL-safe Tailwind
 
-The admin supports RTL locales. Use logical Tailwind classes, never physical ones. An LTR-only class that slips in will misplace UI in Arabic.
+The admin supports RTL locales. Use logical Tailwind classes, never physical:
 
-| Use                                          | Not                           |
-| -------------------------------------------- | ----------------------------- |
-| `ms-*` / `me-*` (margin-inline-start/end)    | `ml-*` / `mr-*`               |
-| `ps-*` / `pe-*` (padding-inline-start/end)   | `pl-*` / `pr-*`               |
-| `start-*` / `end-*` (inset-inline-start/end) | `left-*` / `right-*`          |
-| `text-start` / `text-end`                    | `text-left` / `text-right`    |
-| `border-s` / `border-e`                      | `border-l` / `border-r`       |
-| `rounded-s-*` / `rounded-e-*`                | `rounded-l-*` / `rounded-r-*` |
-| `float-start` / `float-end`                  | `float-left` / `float-right`  |
+| Use                           | Not                           |
+| ----------------------------- | ----------------------------- |
+| `ms-*` / `me-*`               | `ml-*` / `mr-*`               |
+| `ps-*` / `pe-*`               | `pl-*` / `pr-*`               |
+| `start-*` / `end-*`           | `left-*` / `right-*`          |
+| `text-start` / `text-end`     | `text-left` / `text-right`    |
+| `border-s` / `border-e`       | `border-l` / `border-r`       |
+| `rounded-s-*` / `rounded-e-*` | `rounded-l-*` / `rounded-r-*` |
+| `float-start` / `float-end`   | `float-left` / `float-right`  |
 
-For icons that indicate direction (chevrons, arrows, back/forward), flip them in RTL. Use `rtl:-scale-x-100` on the icon, or pick a bidi-aware icon. Don't rely on the icon being visually neutral.
+For directional icons (chevrons, arrows), flip them with `rtl:-scale-x-100` or use a bidi-aware icon.
 
-`LocaleDirectionProvider` (`packages/admin/src/locales/LocaleDirectionProvider.tsx`) syncs `document.documentElement.dir` and `lang` with the active locale. You don't need to set these manually.
+`LocaleDirectionProvider` syncs `document.documentElement.dir`/`lang` automatically.
 
-**Always test new admin UI in Arabic** before considering it done. Switch the locale in the admin and walk through the feature. Broken directionality is the single most common i18n regression.
+**Test new admin UI in Arabic** before declaring done. Broken directionality is the most common i18n regression.
 
-### Content Localization
+# Conventions
 
-Content tables use a row-per-locale model (see migration `019_i18n.ts`):
+## Comments
 
-- Every `ec_*` table has a `locale` column (defaults to `'en'`) and a `translation_group` ULID shared across translations of the same piece of content.
-- Slug uniqueness is `UNIQUE(slug, locale)` -- not global. Two posts can share a slug across locales.
-- Any new query against a content table must filter by `locale` or deliberately operate across locales (e.g. the translations endpoint). Forgetting the filter is a correctness bug, not a style issue.
-- Indexes exist on both `locale` and `translation_group`. Use them.
-- Fetch all translations of a single piece via `GET /_emdash/api/content/{collection}/{id}/translations`.
+Comments are evergreen and addressed to a future reader of the code -- not to whoever reviews the PR. Most comments agents write should not exist. A comment earns its place only when:
 
-When adding new content-table features (new columns, new filters, new list endpoints), ask: does this need to be per-locale or per-translation-group? Per-locale is usually correct for display fields; per-group is correct for anything identifying "the same thing" across languages (e.g. comment counts, view counts might aggregate across the group).
+- the code is unclear and genuinely can't be made clearer (first try making it clearer), or
+- there's a non-obvious reason for something the reader would otherwise get wrong (an ordering constraint, a footgun, an invariant).
 
-### Admin UI: API Error Handling
+Comments are **not**:
 
-All admin API functions use `throwResponseError()` from `lib/api/client.ts` to surface server error messages to the user. Never throw a generic error when the response body contains a message.
+- PR descriptions or summaries of the change
+- messages to the reviewer
+- justification for a decision ("intentionally", "for safety", "we accept", "unlike X")
+- narrative about what you tried and rejected
+- restatements of what the code plainly does
 
-```typescript
-import { apiFetch, throwResponseError } from "./client.js";
+Never reference issues, PRs, or review threads in comments -- they're stale narrative the moment the change merges; that context belongs in the commit message and PR description. Never number comments.
 
-// WRONG -- loses the server's error message
-if (!response.ok) throw new Error("Failed to create term");
+Tool directives are exempt from all of the above: `eslint-disable`, `oxlint-disable`, `@ts-expect-error`, `@ts-ignore`, `prettier-ignore`, `v8 ignore`, and similar are machine instructions, not prose, and the short reason attached to one (`// oxlint-disable-next-line no-await-in-loop -- sequential on purpose`) states why the rule doesn't apply at that site. Keep the reason; don't flag it as justification.
 
-// WRONG -- manually parsing what throwResponseError already does
-if (!response.ok) {
-	const errorData = await response.json().catch(() => ({}));
-	throw new Error(errorData.error?.message || "Failed to create term");
-}
+## Imports
 
-// RIGHT -- parses { error: { message } } body, falls back to generic message
-if (!response.ok) await throwResponseError(response, "Failed to create term");
-```
+- **Internal imports** use `.js` extensions (ESM): `import { X } from "../foo.js"`.
+- **Type-only imports** use `import type` (required where a package's tsconfig turns on `verbatimModuleSyntax`).
+- **Package imports** have no extension: `import { sql } from "kysely"`.
+- **Virtual modules** need a `// @ts-ignore`: `// @ts-ignore - virtual module` above `import virtualConfig from "virtual:emdash/config"`.
+- **Barrel files** separate `export type { ... }` from value exports.
 
-### Admin UI: Confirmation Dialogs
+## Environment
 
-Use `ConfirmDialog` from `components/ConfirmDialog.tsx` for all confirmation modals (delete, disable, demote, etc.). Pass `mutation.error` directly -- don't manage error state manually.
+- Use `import.meta.env.DEV` / `import.meta.env.PROD` (Vite/Astro standard). Never `process.env.NODE_ENV`.
+- Dev-only endpoints must check `import.meta.env.DEV` and `devServer` from `virtual:emdash/build`, and return 403 otherwise. Both are compile-time constants, unspoofable at runtime. `import.meta.env.DEV` alone is not enough: Vite derives it from the build process's `NODE_ENV`, so `NODE_ENV=test astro build` leaves it `true` in deployable output. `devServer` is `true` only under `astro dev`.
+- Public build-time config pattern: `import.meta.env.EMDASH_X || import.meta.env.X || ""`.
+- **Secrets read `process.env` only, never `import.meta.env`** -- Vite statically inlines `import.meta.env`, which bakes build-machine secrets into the bundle and shadows runtime values set on the deployment platform. See `packages/core/src/config/secrets.ts`.
 
-```typescript
-import { ConfirmDialog } from "./ConfirmDialog.js";
+## Cloudflare Env
 
-<ConfirmDialog
-  open={!!deleteSlug}
-  onClose={() => { setDeleteSlug(null); deleteMutation.reset(); }}
-  title="Delete Section?"
-  description="This will permanently delete the section."
-  confirmLabel="Delete"
-  pendingLabel="Deleting..."
-  isPending={deleteMutation.isPending}
-  error={deleteMutation.error}
-  onConfirm={() => deleteMutation.mutate(deleteSlug)}
-/>
-```
+Import `env` directly from `"cloudflare:workers"` -- a virtual module that resolves to the right bindings for the current environment (Worker or local dev).
 
-### Admin UI: Inline Dialog Errors
+Don't manually type the `Env` object. In a Worker context, run `pnpm wrangler types` to generate `worker-configuration.d.ts` (includes wrangler.jsonc bindings and `.env` secrets). Reference it in `tsconfig.json`'s `include`.
 
-For form dialogs and other cases where `ConfirmDialog` doesn't fit, use `DialogError` and `getMutationError()` from `components/DialogError.tsx`:
+Local-dev secrets go in `.env` (read by Wrangler and the Cloudflare Vite plugin since Aug 2025), not `.dev.vars`. Note Wrangler loads either `.dev.vars` or `.env` but never both -- if a `.dev.vars` file exists it wins and `.env` is ignored entirely. Production secrets are set with `wrangler secret put`.
 
-```typescript
-import { DialogError, getMutationError } from "./DialogError.js";
+In libraries used in a Worker but not themselves Workers, install `@cloudflare/workers-types` and reference it in `tsconfig.compilerOptions.types`.
 
-// In JSX -- renders nothing when message is null
-<DialogError message={getMutationError(createMutation.error)} />
+# Testing
 
-// With local error state fallback (e.g. client-side validation)
-<DialogError message={localError || getMutationError(mutation.error)} />
-```
+- **Framework:** Vitest for package tests and Playwright for browser tests. Package tests usually live in that package's `tests/` or `test/` directory; core tests live in `packages/core/tests/`, and browser tests live in `e2e/tests/`.
+- **No mocks for the DB.** Node's built-in SQLite driver by default. PostgreSQL parity tests via a real `pg` connection with per-test schema isolation (set `EMDASH_TEST_PG` to a connection string for a role with `CREATEDB` to opt in).
+- **Utilities:** `tests/utils/test-db.ts` exposes `setupTestDatabase()`, `setupTestDatabaseWithCollections()`, `teardownTestDatabase()` for SQLite and `setupTestPostgresDatabase()` etc. for Postgres. Dialect-agnostic: `setupForDialect`, `setupForDialectWithCollections`, `teardownForDialect`, plus `describeEachDialect(name, fn)`. Use the dialect wrapper for query-builder code -- regressions tend to be dialect-specific.
+- **Core structure:** `packages/core/tests/unit/`, `packages/core/tests/integration/`, and `packages/core/tests/workerd/`. Test files mirror source structure. Each database test gets a fresh DB.
 
-Don't duplicate the error banner styling inline -- always use `DialogError`.
+For a bug fix, add an automated regression test when the failure is deterministic and the test can exercise a stable behavior boundary. Write it first when practical and confirm that it fails for the reported reason. If the only possible test would be brittle, disproportionate, environment-specific, or a restatement of the implementation, do not add it merely to satisfy a TDD rule; report the reproduction and verification instead. Inconvenient setup alone is not a reason to skip a useful test.
 
-### Import Conventions
+**A test must be able to fail on a real regression.** If it can't, it's not a test -- delete it. The common offenders:
 
-- **Internal imports** always use `.js` extensions (ESM requirement):
-  ```typescript
-  import { ContentRepository } from "../../database/repositories/content.js";
-  ```
-- **Type-only imports** must use `import type` (enforced by `verbatimModuleSyntax: true`):
-  ```typescript
-  import type { Kysely } from "kysely";
-  ```
-- **Package imports** do not use extensions: `import { sql } from "kysely"`.
-- **Virtual modules** use `// @ts-ignore` comment:
-  ```typescript
-  // @ts-ignore - virtual module
-  import virtualConfig from "virtual:emdash/config";
-  ```
-- **Barrel files** (`index.ts`) re-export from sub-modules. Separate `export type { ... }` from value exports.
+- **Config-pin tests**: asserting a config literal, constant, or schema shape back at itself. It re-states the source file and fails only when someone makes an intentional change.
+- **Tautological tests**: asserting the implementation detail you just wrote straight back -- add a CSS class to a component, then test the component has that class; call a function with arguments, then assert it was called with those arguments. This re-states the diff, not the behavior. Test what the change does for the user (the element is hidden, the query is filtered), not that the code you wrote is the code you wrote.
+- **Mocking the unit under test**, or a mock that returns the very value the assertion checks. The test then verifies the mock, not the code.
+- **Tests that only exercise third-party code**: Kysely, Zod, and Lingui have their own test suites. Test your behavior, not theirs.
 
-### Environment Gating
+**Never change a test just to make it pass.** Understand why it's failing first -- the test may be the only thing that's right. If you can't work out why, stop and say so.
 
-- **Dev-only endpoints** must check `import.meta.env.DEV` and return 403 if false. This is a compile-time constant -- it cannot be spoofed at runtime.
-- **Never** use `process.env.NODE_ENV` -- always use `import.meta.env.DEV` or `import.meta.env.PROD` (Vite/Astro standard).
-- **Secrets** follow the pattern: `import.meta.env.EMDASH_X || import.meta.env.X || ""` -- check prefixed name first, then generic, then fallback.
-
-### Cloudflare Env
-
-To access the Cloudflare `env` object, import it directly from `"cloudflare:workers"` -- no need to access it from the context in a handler. This is a virtual module that resolves to the correct bindings for the current environment, whether that's a Worker or a local dev environment.
-
-Do not manually type the Cloudflare Env object. When in a Worker context, run `pnpm wrangler types` to generate `worker-configuration.d.ts` with the correct bindings for the current environment. This includes types for bindings in wrangler.jsonc as well as secrets in `.dev.vars`. Regenerate it if you edit the bindings. Ensure it is referenced in `tsconfig.json` under `include` and then the types will be available globally.
-
-If not working in a Worker context, but in a library that will be used in a Worker, install `@cloudflare/workers-types` and reference it in `tsconfig.json` under `compilerOptions.types`. This will allow you to use Cloudflare-specific types like `R2Bucket` and `D1Database` in your code.
-
-### Content Table Lifecycle
-
-Dynamic content tables are managed by `SchemaRegistry` in `schema/registry.ts`:
-
-- **Table names:** `ec_{collection_slug}` (e.g., `ec_posts`). System tables: `_emdash_{name}`.
-- **Slug validation:** `/^[a-z][a-z0-9_]*$/`, max 63 chars. Checked against `RESERVED_COLLECTION_SLUGS` and `RESERVED_FIELD_SLUGS`.
-- **Standard columns:** Every content table gets `id`, `slug`, `status`, `author_id`, `created_at`, `updated_at`, `published_at`, `scheduled_at`, `deleted_at`, `version`, `live_revision_id`, `draft_revision_id`. User-defined field columns are added via `ALTER TABLE`.
-- **Field type mapping:** `FIELD_TYPE_TO_COLUMN` maps: string/text/datetime/image/reference -> TEXT, number -> REAL, integer/boolean -> INTEGER, portableText/json -> JSON.
-- **Orphan discovery:** `discoverOrphanedTables()` finds `ec_*` tables without matching `_emdash_collections` entries. This is used for recovering from crashes during schema changes.
-
-### Testing
-
-- **Framework:** vitest. Tests in `packages/core/tests/`.
-- **Database:** Tests use real in-memory SQLite via `better-sqlite3` + Kysely. No DB mocking.
-- **Utilities:** `tests/utils/test-db.ts` provides `createTestDatabase()`, `setupTestDatabase()` (with migrations), and `setupTestDatabaseWithCollections()` (with standard post/page collections).
-- **Structure:** `tests/unit/` for unit, `tests/integration/` for integration (real DB), `tests/e2e/` for Playwright. Test files mirror source structure.
-- **Lifecycle:** Each test gets a fresh in-memory DB in `beforeEach`, destroyed in `afterEach`.
-
-### URL and Redirect Handling
-
-When accepting redirect URLs from query params or request bodies:
-
-- Validate the URL starts with `/` (relative path only).
-- Reject URLs starting with `//` (protocol-relative -- would redirect to external hosts).
-- HTML-escape any URL values before interpolating into HTML responses.
-- Prefer server-side `Response.redirect()` over HTML `<meta http-equiv="refresh">`.
-
-## Toolchain
+# Toolchain
 
 - **pnpm** -- package manager
 - **tsdown** -- TypeScript builds (ESM + DTS)
 - **vitest** -- testing
-- **oxfmt** -- code formatting (tabs for indentation). All source files use tabs, not spaces.
+- **oxfmt** -- formatting (configured in `.oxfmtrc.json`). Prettier, configured in `.prettierrc`, formats only `.astro` files. All source files use tabs.
 
-## TypeScript Configuration
+TypeScript settings differ per package. Check the package's `tsconfig.json` and the config it extends; `packages/core`, for example, turns `noUncheckedIndexedAccess` off.
 
-- Target: ES2022
-- Module: preserve (for bundler compatibility)
-- Strict mode with `noUncheckedIndexedAccess`, `noImplicitOverride`
+# Dev Bypass for Browser Testing
 
-## Dev Bypass for Browser Testing
+Passkey auth can't be automated in browser tests. Two dev-only endpoints (`astro dev` only, 403 in build output):
 
-EmDash uses passkey authentication which cannot be automated in browser tests. Two dev-only endpoints are available to bypass authentication:
+- `GET /_emdash/api/setup/dev-bypass?redirect=/_emdash/admin` -- runs migrations, creates a dev admin user (`dev@emdash.local`), establishes a session, redirects.
+- `GET /_emdash/api/auth/dev-bypass?redirect=/_emdash/admin` -- assumes setup is complete, just creates a session.
 
-### Setup Bypass
-
-Skips the setup wizard, runs migrations, creates a dev admin user, and establishes a session:
-
-```
-GET /_emdash/api/setup/dev-bypass?redirect=/_emdash/admin
-```
-
-### Auth Bypass
-
-Creates a session for the dev admin user (assumes setup is already complete):
-
-```
-GET /_emdash/api/auth/dev-bypass?redirect=/_emdash/admin
-```
-
-### Usage in Agent Browser
-
-When testing the admin UI with agent-browser, navigate to the setup bypass URL first:
+With Playwright (the `agent-browser` skill has the CLI equivalent):
 
 ```typescript
 await page.goto("http://localhost:4321/_emdash/api/setup/dev-bypass?redirect=/_emdash/admin");
 ```
-
-This will:
-
-1. Run database migrations
-2. Create a dev admin user (`dev@emdash.local`)
-3. Set up a session cookie
-4. Redirect to the admin dashboard
-
-**Note**: These endpoints only work when `import.meta.env.DEV` is true. They return 403 in production.

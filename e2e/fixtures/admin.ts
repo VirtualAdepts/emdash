@@ -4,13 +4,14 @@
  * Provides a clean API for interacting with the EmDash admin UI.
  */
 
-import { type Page, expect } from "@playwright/test";
+import { type Locator, type Page, expect } from "@playwright/test";
 
 // Regex patterns
 const ADMIN_URL_PATTERN = /\/_emdash\/admin/;
 const ADMIN_DASHBOARD_PATTERN = /\/_emdash\/admin\/?$/;
 const CONTENT_ID_EXTRACTION_PATTERN = /\/content\/[^/]+\/([^/]+)$/;
 const MENU_URL_PATTERN = /\/_emdash\/admin\/menus\//;
+const SAVE_ACTION_LABEL = /^(Save|Save draft|Saving\.\.\.)$/;
 const SETUP_PAGE_PATTERN = /\/_emdash\/admin\/setup/;
 
 export class AdminPage {
@@ -28,11 +29,34 @@ export class AdminPage {
 	 * Navigates through the bypass URLs which sets cookies in the browser context.
 	 */
 	async devBypassAuth(): Promise<void> {
-		// Navigate to setup bypass - this sets up the site AND creates a session
-		// The redirect param sends us to auth bypass to ensure cookies are set
-		await this.page.goto("/_emdash/api/setup/dev-bypass?redirect=/_emdash/admin/");
+		// Set up the site and establish a session, landing on the shell-free
+		// auth/me JSON endpoint instead of the admin shell. The shell opens
+		// the first-login welcome modal whenever its currentUser query
+		// resolves with isFirstLogin — on a cold workerd start that can be
+		// seconds after the sidebar renders, after dismissOnboardingModal()'s
+		// 2s visibility window has passed, leaving the modal covering the
+		// page (actions run 28678460523, E2E Cloudflare shard 3/8). Clearing
+		// the flag before the shell ever loads removes the race instead of
+		// retiming it.
+		// The bypass redirects via meta refresh, and its ?redirect= query
+		// contains the auth/me path — so match on pathname, not the full URL,
+		// or the wait resolves on the bypass page itself and the next goto
+		// races the pending redirect.
+		await this.page.goto("/_emdash/api/setup/dev-bypass?redirect=/_emdash/api/auth/me");
+		await this.page.waitForURL((url) => url.pathname === "/_emdash/api/auth/me", {
+			timeout: 30000,
+		});
 
-		// Wait for the redirect to complete and admin shell to appear
+		// page.request shares the session cookie; X-EmDash-Request is the
+		// CSRF header the auth middleware requires on state-changing routes.
+		const dismissed = await this.page.request.post("/_emdash/api/auth/me", {
+			headers: { "X-EmDash-Request": "1" },
+			data: { action: "dismissWelcome" },
+		});
+		expect(dismissed.status()).toBe(200);
+
+		// Load the admin shell with the first-login flag already cleared.
+		await this.page.goto(`${this.baseUrl}/`);
 		await this.page.waitForURL(ADMIN_URL_PATTERN, { timeout: 30000 });
 
 		// Wait for page to be usable. Race networkidle (Vite dep re-optimization) against
@@ -230,6 +254,7 @@ export class AdminPage {
 	 */
 	async goToSetup(): Promise<void> {
 		await this.goto("/setup");
+		await this.waitForHydration();
 	}
 
 	// ============================================
@@ -310,21 +335,24 @@ export class AdminPage {
 	}
 
 	/**
-	 * Click the save button
+	 * Click the editor's save button.
 	 */
 	async clickSave(): Promise<void> {
-		await this.page.locator('button:has-text("Save")').click();
+		await this.page.locator('form button[type="submit"]').first().click();
 	}
 
 	/**
 	 * Wait for save to complete
 	 */
 	async waitForSaveComplete(): Promise<void> {
-		// Wait for the save button to show "Saved" or stop showing "Saving..."
+		// Mobile can hide the save control with CSS while a write is pending, so
+		// wait for it to unmount or change its accessible name, not become hidden.
+		// Scoped to the editor bar: the mobile Settings "Save draft" stays mounted.
 		await this.page
-			.getByRole("button", { name: "Saved" })
-			.waitFor({ timeout: 10000 })
-			.catch(() => {});
+			.locator("[data-emdash-editor-bar]")
+			.getByRole("button", { name: SAVE_ACTION_LABEL, includeHidden: true })
+			.first()
+			.waitFor({ state: "detached", timeout: 10000 });
 		await this.waitForLoading();
 	}
 
@@ -395,8 +423,8 @@ export class AdminPage {
 		await this.page.getByRole("button", { name: "Create Menu" }).first().click();
 
 		// Fill form
-		await this.page.getByLabel("Name").fill(name);
-		await this.page.getByLabel("Label").fill(label);
+		await this.page.getByLabel("Name", { exact: true }).fill(name);
+		await this.page.getByLabel("Label", { exact: true }).fill(label);
 
 		// Submit and wait for navigation
 		await Promise.all([
@@ -408,47 +436,79 @@ export class AdminPage {
 	}
 
 	/**
-	 * Add a custom link to current menu
+	 * Add a custom link to the current menu
 	 */
 	async addMenuLink(label: string, url: string): Promise<void> {
-		// Click add link button
-		await this.page.getByRole("button", { name: "Add Custom Link" }).first().click();
-
-		// Wait for dialog to appear
-		await this.page.waitForSelector('[role="dialog"]', { state: "visible", timeout: 5000 });
-
-		// Fill form (scope to dialog to avoid ambiguity)
-		const dialog = this.page.locator('[role="dialog"]');
-		await dialog.getByLabel("Label").fill(label);
-		await dialog.getByLabel("URL").fill(url);
-
-		// Submit
-		await dialog.getByRole("button", { name: "Add" }).click();
-
-		// Wait for dialog to close
-		await this.page.waitForSelector('[role="dialog"]', { state: "hidden" });
+		await this.addMenuLinks([{ label, url }]);
 	}
 
 	/**
-	 * Delete a menu
+	 * Add custom links to the current menu, all from one Add items dialog
 	 */
-	async deleteMenu(name: string): Promise<void> {
-		// Find menu row and click delete
-		const menuRow = this.page.locator(`a[href*="/menus/${name}"]`).first();
-		const row = menuRow.locator("..");
-		await row.locator('button:has(svg[class*="Trash"])').click();
+	async addMenuLinks(links: { label: string; url: string }[]): Promise<void> {
+		await this.page.getByRole("main").getByRole("button", { name: "Add items" }).click();
 
-		// Confirm deletion
-		await this.page.click('button:has-text("Delete"):not([disabled])');
+		const dialog = this.page.getByRole("dialog", { name: "Add items", exact: true });
+		await expect(dialog).toBeVisible();
+		await dialog.getByRole("combobox", { name: "Source" }).click();
+		await this.page.getByRole("option", { name: "Custom link" }).click();
+
+		for (const link of links) {
+			await dialog.getByLabel("Label", { exact: true }).fill(link.label);
+			await dialog.getByRole("combobox", { name: "Link" }).fill(link.url);
+			await dialog.getByRole("button", { name: "Add another link" }).click();
+		}
+
+		const count = links.length;
+		await dialog
+			.getByRole("button", { name: `Add ${count} ${count === 1 ? "item" : "items"}`, exact: true })
+			.click();
+		await expect(dialog).not.toBeVisible();
+	}
+
+	/**
+	 * Choose an action from the "⋯" menu of a menu card (Menus list) or a menu item row (menu editor)
+	 */
+	async chooseMenuAction(label: string, action: string): Promise<void> {
+		await this.page.getByRole("button", { name: `Actions for ${label}`, exact: true }).click();
+		await this.page.getByRole("menuitem", { name: action, exact: true }).click();
+	}
+
+	/**
+	 * Delete a menu from the Menus list
+	 */
+	async deleteMenu(label: string): Promise<void> {
+		await this.chooseMenuAction(label, "Delete");
+		const dialog = this.page.getByRole("dialog", { name: "Delete menu", exact: true });
+		await dialog.getByRole("button", { name: "Delete", exact: true }).click();
+		await expect(dialog).not.toBeVisible();
+	}
+
+	/**
+	 * The menu editor's item labels, in menu order
+	 */
+	menuItemLabels(): Locator {
+		return this.page
+			.getByRole("list", { name: "Menu items" })
+			.getByRole("listitem")
+			.locator("button[title]");
+	}
+
+	/**
+	 * The menu editor row for the item with this label
+	 */
+	menuItemRow(label: string): Locator {
+		return this.page
+			.getByRole("list", { name: "Menu items" })
+			.getByRole("listitem")
+			.filter({ has: this.page.getByRole("button", { name: label, exact: true }) });
 	}
 
 	/**
 	 * Get list of menu items
 	 */
 	async getMenuItems(): Promise<string[]> {
-		const items = this.page.locator(".border.rounded-lg.p-4 .font-medium");
-		const texts = await items.allTextContents();
-		return texts;
+		return this.menuItemLabels().allTextContents();
 	}
 
 	// ============================================
@@ -460,7 +520,7 @@ export class AdminPage {
 	 * Returns empty array if locale column is not shown.
 	 */
 	async getLocaleColumnValues(): Promise<string[]> {
-		const cells = this.page.locator("table tbody tr td span.rounded.bg-kumo-tint");
+		const cells = this.page.locator("table tbody tr td span.rounded.bg-kumo-tint:visible");
 		return cells.allTextContents();
 	}
 
@@ -504,7 +564,7 @@ export class AdminPage {
 	async clickEditTranslation(locale: string): Promise<void> {
 		const sidebar = this.page.locator("div:has(> h3:text-is('Translations'))");
 		const localeRow = sidebar.locator(`div:has(> div > span.uppercase:text-is("${locale}"))`);
-		await localeRow.getByRole("link", { name: "Edit" }).click();
+		await localeRow.getByRole("button", { name: "Edit" }).click();
 	}
 
 	/**
@@ -526,7 +586,7 @@ export class AdminPage {
 		const sidebar = this.page.locator("div:has(> h3:text-is('Translations'))");
 		const localeRow = sidebar.locator(`div:has(> div > span.uppercase:text-is("${locale}"))`);
 		return localeRow
-			.getByRole("link", { name: "Edit" })
+			.getByRole("button", { name: "Edit" })
 			.isVisible({ timeout: 3000 })
 			.catch(() => false);
 	}

@@ -23,6 +23,48 @@ function messageOf(error: unknown): string {
 }
 
 /**
+ * Returns true when `error` is a "column does not exist" error.
+ * Used to handle where filters that reference non-existent field names
+ * gracefully (return empty results) instead of propagating a SQL error.
+ * When `column` is given, only errors naming that column match.
+ */
+export function isMissingColumnError(error: unknown, column?: string): boolean {
+	const message = messageOf(error);
+	if (!message) return false;
+	if (column && !message.includes(column.toLowerCase())) return false;
+
+	// SQLite / D1: "no such column: foo"
+	if (message.includes("no such column")) return true;
+
+	// PostgreSQL SQLSTATE 42703: 'column "foo" does not exist'
+	// Exclude "relation" to avoid false positives on table names containing "column"
+	if (
+		message.includes("does not exist") &&
+		message.includes("column") &&
+		!message.includes("relation")
+	)
+		return true;
+
+	return false;
+}
+
+const MISSING_COLUMN_WORD_RE = /\bcolumn\b/;
+const SQLITE_MISSING_COLUMN_RE =
+	/\bno such column:\s*([^:\r\n]+?)(?= - should this be a string literal in single-quotes\?|:|$)/;
+const POSTGRES_MISSING_COLUMN_RE = /\bcolumn\s+(.+?)\s+does not exist\b/;
+const COLUMN_IDENTIFIER_RE =
+	/^(?:"[a-z_][a-z0-9_]*"|[a-z_][a-z0-9_]*)(?:\.(?:"[a-z_][a-z0-9_]*"|[a-z_][a-z0-9_]*))?$/;
+
+/** The missing column, including its qualifier if present, normalized for comparison. */
+export function getMissingColumnIdentifier(error: unknown): string | undefined {
+	const message = messageOf(error);
+	const identifier =
+		SQLITE_MISSING_COLUMN_RE.exec(message)?.[1] ?? POSTGRES_MISSING_COLUMN_RE.exec(message)?.[1];
+	if (!identifier || !COLUMN_IDENTIFIER_RE.test(identifier.trim())) return undefined;
+	return identifier.trim().replaceAll('"', "");
+}
+
+/**
  * Returns true when `error` is a "table does not exist" error across the
  * dialects EmDash supports (D1/SQLite and PostgreSQL). Used by runtime
  * probes to treat pre-migration databases as empty without logging a scary
@@ -38,7 +80,9 @@ export function isMissingTableError(error: unknown): boolean {
 
 	// PostgreSQL (and some MySQL variants): "relation ... does not exist" /
 	// "table ... does not exist" / "doesn't exist".
+	// A missing column also names its relation; that is not a missing table.
 	if (message.includes("does not exist") || message.includes("doesn't exist")) {
+		if (MISSING_COLUMN_WORD_RE.test(message)) return false;
 		return message.includes("relation") || message.includes("table");
 	}
 

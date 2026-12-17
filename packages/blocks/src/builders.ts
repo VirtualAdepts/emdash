@@ -1,4 +1,6 @@
 import type {
+	AccordionBlock,
+	ActionElement,
 	ActionsBlock,
 	BannerBlock,
 	Block,
@@ -13,13 +15,19 @@ import type {
 	ContextBlock,
 	DateInputElement,
 	RadioElement,
+	RepeaterElement,
+	RepeaterSubField,
 	DividerBlock,
-	Element,
+	EmptyBlock,
 	FieldsBlock,
 	FormBlock,
 	FormField,
 	HeaderBlock,
 	ImageBlock,
+	LinkElement,
+	LinkTarget,
+	MediaPickerElement,
+	MenuElement,
 	MeterBlock,
 	NumberInputElement,
 	SecretInputElement,
@@ -31,6 +39,8 @@ import type {
 	TableColumn,
 	TextInputElement,
 	ToggleElement,
+	TabBlock,
+	TabPanel,
 } from "./types.js";
 
 // ── Block Builders ───────────────────────────────────────────────────────────
@@ -43,7 +53,10 @@ function header(text: string, opts?: { blockId?: string }): HeaderBlock {
 	};
 }
 
-function section(text: string, opts?: { accessory?: Element; blockId?: string }): SectionBlock {
+function section(
+	text: string,
+	opts?: { accessory?: ActionElement; blockId?: string },
+): SectionBlock {
 	return {
 		type: "section",
 		text,
@@ -89,7 +102,7 @@ function table(opts: {
 	};
 }
 
-function actionsBlock(elements: Element[], opts?: { blockId?: string }): ActionsBlock {
+function actionsBlock(elements: ActionElement[], opts?: { blockId?: string }): ActionsBlock {
 	return {
 		type: "actions",
 		elements,
@@ -179,6 +192,34 @@ function textInput(
 			initial_value: opts.initialValue,
 		}),
 		...(opts?.multiline !== undefined && { multiline: opts.multiline }),
+	};
+}
+
+function link(
+	label: string,
+	target: LinkTarget,
+	opts?: { appearance?: LinkElement["appearance"] },
+): LinkElement {
+	return {
+		type: "link",
+		label,
+		target,
+		...(opts?.appearance !== undefined && { appearance: opts.appearance }),
+	};
+}
+
+function menu(
+	actionId: string,
+	label: string,
+	items: Array<{ label: string; value: string }>,
+	opts?: { style?: MenuElement["style"] },
+): MenuElement {
+	return {
+		type: "menu",
+		action_id: actionId,
+		label,
+		items,
+		...(opts?.style !== undefined && { style: opts.style }),
 	};
 }
 
@@ -325,6 +366,50 @@ function radio(
 	};
 }
 
+function repeater(
+	actionId: string,
+	label: string,
+	fields: RepeaterSubField[],
+	opts?: {
+		itemLabel?: string;
+		minItems?: number;
+		maxItems?: number;
+		initialValue?: Array<Record<string, unknown>>;
+	},
+): RepeaterElement {
+	return {
+		type: "repeater",
+		action_id: actionId,
+		label,
+		fields,
+		...(opts?.itemLabel !== undefined && { item_label: opts.itemLabel }),
+		...(opts?.minItems !== undefined && { min_items: opts.minItems }),
+		...(opts?.maxItems !== undefined && { max_items: opts.maxItems }),
+		...(opts?.initialValue !== undefined && { initial_value: opts.initialValue }),
+	};
+}
+
+function mediaPicker(
+	actionId: string,
+	label: string,
+	opts?: {
+		mimeTypeFilter?: string;
+		initialValue?: string;
+		placeholder?: string;
+		darkActionId?: string;
+	},
+): MediaPickerElement {
+	return {
+		type: "media_picker",
+		action_id: actionId,
+		label,
+		...(opts?.mimeTypeFilter !== undefined && { mime_type_filter: opts.mimeTypeFilter }),
+		...(opts?.initialValue !== undefined && { initial_value: opts.initialValue }),
+		...(opts?.placeholder !== undefined && { placeholder: opts.placeholder }),
+		...(opts?.darkActionId !== undefined && { dark_action_id: opts.darkActionId }),
+	};
+}
+
 function timeseriesChart(opts: {
 	blockId?: string;
 	series: ChartSeries[];
@@ -397,6 +482,55 @@ function codeBlock(opts: {
 	};
 }
 
+function tabBlock(
+	panels: TabPanel[],
+	opts?: {
+		defaultTab?: number;
+		blockId?: string;
+	},
+): TabBlock {
+	return {
+		type: "tab",
+		panels,
+		...(opts?.defaultTab !== undefined && { default_tab: opts.defaultTab }),
+		...(opts?.blockId !== undefined && { block_id: opts.blockId }),
+	};
+}
+
+function empty(opts: {
+	blockId?: string;
+	title: string;
+	description?: string;
+	commandLine?: string;
+	size?: "sm" | "base" | "lg";
+	actions?: ActionElement[];
+}): EmptyBlock {
+	return {
+		type: "empty",
+		title: opts.title,
+		...(opts.description !== undefined && { description: opts.description }),
+		...(opts.commandLine !== undefined && { command_line: opts.commandLine }),
+		...(opts.size !== undefined && { size: opts.size }),
+		...(opts.actions !== undefined && { actions: opts.actions }),
+		...(opts.blockId !== undefined && { block_id: opts.blockId }),
+	};
+}
+
+function accordion(opts: {
+	blockId?: string;
+	label: string;
+	blocks: Block[];
+	defaultOpen?: boolean;
+}): AccordionBlock {
+	return {
+		type: "accordion",
+		label: opts.label,
+		blocks: opts.blocks,
+		...(opts.defaultOpen !== undefined && { default_open: opts.defaultOpen }),
+		...(opts.blockId !== undefined && { block_id: opts.blockId }),
+	};
+}
+
 // ── Exports ──────────────────────────────────────────────────────────────────
 
 export const blocks = {
@@ -416,6 +550,9 @@ export const blocks = {
 	banner: bannerBlock,
 	meter,
 	code: codeBlock,
+	tab: tabBlock,
+	empty,
+	accordion,
 };
 
 export const elements = {
@@ -424,9 +561,13 @@ export const elements = {
 	select,
 	toggle,
 	button,
+	link,
+	menu,
 	secretInput,
 	checkbox,
 	combobox,
 	dateInput,
 	radio,
+	repeater,
+	mediaPicker,
 };

@@ -8,7 +8,7 @@
  * - Cron (every 30 min): ambient baseline. Runs untagged; fills gaps between deploys
  *   and catches drift the queue might miss (subscription downtime, DLQ, etc).
  * - POST /api/trigger: ad-hoc manual measurement, tagged `source=manual`.
- *   Expected to be protected by a Cloudflare Access policy at the edge.
+ *   Requires a Cloudflare Access token; see `access.ts`.
  *
  * HTTP endpoints other than /api/trigger are read-only: JSON API at /api/* and
  * the static dashboard at /.
@@ -19,7 +19,7 @@ import type { PerfQueueMessage } from "./events.js";
 import { isBuildSucceeded } from "./events.js";
 import { resolvePrForSha } from "./github.js";
 import { runMeasurements } from "./measure.js";
-import { DEMO_WORKER_NAME } from "./routes.js";
+import { TRIGGER_WORKER_NAME } from "./routes.js";
 import { insertResults } from "./store.js";
 
 /**
@@ -32,8 +32,10 @@ async function handleBuildSucceeded(
 	event: Extract<PerfQueueMessage, { type: "cf.workersBuilds.worker.build.succeeded" }>,
 ): Promise<void> {
 	const workerName = event.source.workerName;
-	if (workerName !== DEMO_WORKER_NAME) {
-		// Not our demo -- ignore.
+	if (workerName !== TRIGGER_WORKER_NAME) {
+		// Not our trigger worker -- ignore. Both demos build from the same
+		// commit, so one event covers both sites; measuring on every known
+		// worker's event would double our load without adding signal.
 		return;
 	}
 

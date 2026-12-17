@@ -1,335 +1,120 @@
 ---
-title: Content Model
-description: EmDash's database-first content model—how schema is stored, modified at runtime, and queried.
+title: Content model
+description: How collections, fields, entries, generated types, and seed files describe site content.
 ---
 
-import { Aside, Card, CardGrid, Steps } from "@astrojs/starlight/components";
+import { Aside } from "@astrojs/starlight/components";
 
-EmDash uses a **database-first content model** where schema definitions live in the database, not in code. This is a fundamental design choice that enables runtime schema modification and non-developer-friendly setup.
+A content model describes the information your site stores. In EmDash, the model is made of
+collections and fields. The database stores that model, and the admin panel uses it to build the
+forms editors work with.
 
-## Schema as Data
+## Collections, fields, and entries
 
-Traditional CMSs like Strapi or Keystatic require you to define schema in code:
+A **collection** is a kind of content, such as Posts, Products, or Authors. A **field** is one piece
+of information on that content, such as a title, body, price, or author reference. An **entry** is
+one saved item in a collection.
 
-```ts
-// Traditional approach - schema in code
-const posts = collection({
-	fields: {
-		title: text({ required: true }),
-		content: richText(),
-	},
-});
+For example, a Posts collection might have these fields:
+
+```text
+Posts
+├── Title          short text, required
+├── Excerpt        long text, optional
+├── Content        rich text, optional
+└── Featured image image, optional
 ```
 
-EmDash stores this same information in database tables:
+EmDash also manages information that every entry needs, including its ID, public slug, publishing
+state, author, creation and update times, locale, and revision references. Query results expose this
+standard information alongside the fields defined for the collection.
 
-```sql
--- _emdash_collections table
-INSERT INTO _emdash_collections (slug, label)
-VALUES ('posts', 'Blog Posts');
+Deleting an entry moves it to the trash by setting its deletion time. An administrator can restore
+it until someone permanently deletes it from the trash. This entry workflow is different from
+deleting a field or collection, which changes the schema and removes stored data.
 
--- _emdash_fields table
-INSERT INTO _emdash_fields (collection_id, slug, type, required)
-VALUES
-  ('coll_abc', 'title', 'string', true),
-  ('coll_abc', 'content', 'portableText', false);
-```
+## One model, two ways to manage it
 
-Both approaches define the same content structure. The difference is where that structure lives and how it can be modified.
+Administrators can create and edit collections under **Content Types** in the admin panel. EmDash
+updates the database schema, and the content editor uses the change the next time it loads the
+collection.
 
-## Why Database-First?
+A seed file describes a starting model in JSON. Templates use seeds to create collections and other
+site data during setup. Teams can also keep a seed in version control and apply it when creating
+another environment. The admin panel and a seed do not create separate models; both change the
+model stored in the target database.
 
-<CardGrid>
-	<Card title="Runtime Modification" icon="pencil">
-		Create and edit content types without code changes or rebuilds. Non-developers can design their
-		data model through the admin UI.
-	</Card>
-	<Card title="Real SQL Columns" icon="seti:db">
-		Unlike WordPress's EAV (Entity-Attribute-Value) model, each field gets a real column. Proper
-		indexing, foreign keys, and query optimization.
-	</Card>
-	<Card title="Self-Documenting" icon="document">
-		Database tools can inspect schema directly. No need to parse code to understand the data model.
-	</Card>
-	<Card title="Migration Path" icon="right-arrow">
-		Export schema as JSON for version control. Import schema in new environments.
-	</Card>
-</CardGrid>
+The following seed fragment defines the four custom fields in the Posts example:
 
-## Schema Tables
-
-Two system tables define your content structure:
-
-### Collections Table
-
-```sql
-CREATE TABLE _emdash_collections (
-  id TEXT PRIMARY KEY,
-  slug TEXT UNIQUE NOT NULL,        -- "posts", "products"
-  label TEXT NOT NULL,              -- "Blog Posts"
-  label_singular TEXT,              -- "Post"
-  description TEXT,
-  icon TEXT,                        -- Lucide icon name
-  supports JSON,                    -- ["drafts", "revisions", "preview"]
-  source TEXT,                      -- How it was created
-  created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-  updated_at TEXT
-);
-```
-
-The `source` field tracks how the collection was created:
-
-| Source             | Description                        |
-| ------------------ | ---------------------------------- |
-| `manual`           | Created via admin UI               |
-| `template:blog`    | Created by a template's seed file  |
-| `import:wordpress` | Imported from WordPress            |
-| `discovered`       | Auto-discovered from existing data |
-
-### Fields Table
-
-```sql
-CREATE TABLE _emdash_fields (
-  id TEXT PRIMARY KEY,
-  collection_id TEXT REFERENCES _emdash_collections(id),
-  slug TEXT NOT NULL,               -- Column name: "title", "price"
-  label TEXT NOT NULL,              -- Display label
-  type TEXT NOT NULL,               -- Field type
-  column_type TEXT NOT NULL,        -- SQLite type: TEXT, REAL, INTEGER, JSON
-  required INTEGER DEFAULT 0,
-  unique_field INTEGER DEFAULT 0,
-  default_value TEXT,               -- JSON-encoded default
-  validation JSON,                  -- Validation rules
-  widget TEXT,                      -- Custom widget identifier
-  options JSON,                     -- Widget options
-  sort_order INTEGER,
-  created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-  UNIQUE(collection_id, slug)
-);
-```
-
-## Content Tables
-
-Each collection gets its own table with the `ec_` prefix. When you create a "products" collection with title and price fields:
-
-```sql
-CREATE TABLE ec_products (
-  -- System columns (always present)
-  id TEXT PRIMARY KEY,
-  slug TEXT UNIQUE,
-  status TEXT DEFAULT 'draft',
-  author_id TEXT,
-  created_at TEXT DEFAULT (datetime('now')),
-  updated_at TEXT DEFAULT (datetime('now')),
-  published_at TEXT,
-  deleted_at TEXT,                  -- Soft delete
-  version INTEGER DEFAULT 1,        -- Optimistic locking
-
-  -- Content columns (from field definitions)
-  title TEXT NOT NULL,
-  price REAL
-);
-```
-
-<Aside type="tip">
-	System columns are automatically added to every content table. You don't define them as
-	fields—they're always present.
-</Aside>
-
-## Runtime Schema Changes
-
-When you add a field via the admin UI, EmDash:
-
-<Steps>
-	1. Inserts a record into `_emdash_fields` 2. Runs `ALTER TABLE ec_collection ADD COLUMN
-	column_name TYPE` 3. Regenerates the Zod schema for validation
-</Steps>
-
-SQLite supports these `ALTER TABLE` operations at runtime:
-
-| Operation          | Supported                   |
-| ------------------ | --------------------------- |
-| Add column         | Yes                         |
-| Rename column      | Yes                         |
-| Drop column        | Yes (SQLite 3.35+)          |
-| Change column type | No (requires table rebuild) |
-
-For type changes, EmDash handles the table rebuild transparently: create new table → copy data → drop old table → rename new table.
-
-## Schema vs. Content Separation
-
-EmDash maintains a clear separation:
-
-| Concern      | Location                 | Tables                                      |
-| ------------ | ------------------------ | ------------------------------------------- |
-| **Schema**   | System tables            | `_emdash_collections`, `_emdash_fields` |
-| **Content**  | Per-collection tables    | `ec_posts`, `ec_products`, etc.             |
-| **Media**    | Separate table + storage | `media` table + R2/S3                       |
-| **Settings** | Options table            | `options` with `site:` prefix               |
-
-This separation means:
-
-- Schema can be exported without content
-- Content can be migrated between schemas
-- System tables are never cluttered with user data
-
-## Validation at Runtime
-
-EmDash builds Zod schemas from database field definitions at startup:
-
-```ts
-// Simplified example
-function buildSchema(fields: Field[]): ZodSchema {
-	const shape: Record<string, ZodType> = {};
-
-	for (const field of fields) {
-		let zodType = fieldTypeToZod(field.type);
-
-		if (field.required) {
-			zodType = zodType.required();
-		}
-
-		if (field.validation?.min !== undefined) {
-			zodType = zodType.min(field.validation.min);
-		}
-
-		shape[field.slug] = zodType;
-	}
-
-	return z.object(shape);
-}
-```
-
-Content is validated against these runtime schemas on every create and update operation.
-
-## TypeScript Integration
-
-Generate TypeScript types from your database schema:
-
-```bash
-# Fetch schema from database, generate types
-npx emdash types
-```
-
-This generates `.emdash/types.ts`:
-
-```ts
-// .emdash/types.ts (generated)
-export interface Post {
-	title: string;
-	content: PortableTextBlock[];
-	excerpt?: string;
-	featuredImage?: string;
-}
-
-export interface Product {
-	title: string;
-	price: number;
-	quantity: number;
-}
-
-// Typed overloads for query functions
-declare module "emdash" {
-	export function getEmDashCollection(
-		type: "posts",
-	): Promise<{ entries: ContentEntry<Post>[]; error?: Error }>;
-
-	export function getEmDashEntry(
-		type: "products",
-		id: string,
-	): Promise<{ entry: ContentEntry<Product> | null; error?: Error; isPreview: boolean }>;
-}
-```
-
-<Aside type="note">
-	Type generation is optional but recommended. It gives you autocomplete and type checking for your
-	dynamically-defined collections.
-</Aside>
-
-## Developer vs. Non-Developer Workflow
-
-**Developers** can use the CLI:
-
-```bash
-# Fetch schema, generate types
-npx emdash types
-
-# Export schema as JSON
-npx emdash export-seed > seed.json
-```
-
-**Non-developers** use the admin UI exclusively:
-
-1. Open **Content Types** in the admin panel
-2. Click **Add Collection**
-3. Define fields through the visual builder
-4. Start creating content immediately
-
-Both approaches modify the same underlying database tables.
-
-## Seed Files
-
-Templates and exports use JSON seed files for portable schema definitions:
-
-```json
+```json title="seed/seed.json"
 {
 	"version": "1",
 	"collections": [
 		{
 			"slug": "posts",
-			"label": "Blog Posts",
+			"label": "Posts",
 			"labelSingular": "Post",
-			"supports": ["drafts", "revisions", "preview"],
 			"fields": [
-				{ "slug": "title", "type": "string", "required": true },
-				{ "slug": "content", "type": "portableText" },
-				{ "slug": "featuredImage", "type": "image" }
+				{
+					"slug": "title",
+					"label": "Title",
+					"type": "string",
+					"required": true
+				},
+				{ "slug": "excerpt", "label": "Excerpt", "type": "text" },
+				{ "slug": "content", "label": "Content", "type": "portableText" },
+				{ "slug": "featured_image", "label": "Featured Image", "type": "image" }
 			]
 		}
-	],
-	"taxonomies": [{ "name": "category", "label": "Categories", "hierarchical": true }],
-	"menus": [{ "name": "primary", "label": "Primary Navigation" }]
+	]
 }
 ```
 
-Apply seed files programmatically:
+The [seed file reference](/themes/seed-files/) covers conflict handling and the other objects a seed
+can contain, including settings, taxonomies, menus, widget areas, redirects, and sample content.
 
-```ts
-import { applySeed, validateSeed } from "emdash/seed";
-import seedData from "./.emdash/seed.json";
+## Changing a model with existing content
 
-// Validate first
-const { valid, errors } = validateSeed(seedData);
+Adding a collection creates an empty place for new entries. Adding an optional field adds that field
+to every entry, but existing entries have no value until an editor or migration supplies one. A
+default value can provide the initial value when the field is added.
 
-// Apply (idempotent - safe to re-run)
-await applySeed(db, seedData, {
-	includeContent: true,
-	onConflict: "skip", // 'skip' | 'update' | 'error'
-});
-```
+Labels, descriptions, validation rules, search settings, and field order can be updated without
+replacing the field. Collection and field slugs are stable identifiers: the admin panel sets them at
+creation and does not offer a rename later.
 
-## Comparison with Other Approaches
+<Aside type="caution" title="Deletion and type changes need different plans">
+	Deleting a field drops its database column and removes that value from every entry. Deleting a
+	collection drops its content table and all entries in the collection. These actions are not the
+	same as moving an entry to the trash.
 
-| Approach      | Schema Location | Runtime Modification    | Type Safety        |
-| ------------- | --------------- | ----------------------- | ------------------ |
-| **EmDash**  | Database        | Yes (full)              | Generated from DB  |
-| **WordPress** | PHP code + EAV  | Limited (meta fields)   | None               |
-| **Strapi**    | Code files      | No (rebuild required)   | Generated at build |
-| **Sanity**    | Code files      | No (schema must deploy) | Built-in           |
-| **Directus**  | Database        | Yes (full)              | Generated from DB  |
+	The admin panel does not let you change the type of an existing field. The schema API only permits
+	in-place changes among `string`, `text`, and `slug`, which share compatible text storage. Other
+	type changes, changes to `required` or `unique`, and changing a translatable field to
+	non-translatable require a content migration.
 
-EmDash follows the Directus model: database-first with optional type generation. This provides maximum flexibility while still supporting type-safe development when desired.
+	Back up production data, test the migration against representative content, and update every
+	query or component that depends on the changed field before applying a destructive change.
+</Aside>
 
-## Next Steps
+Read [Evolving a deployed site's schema](/deployment/schema-evolution/) before changing a model used
+in production.
 
-<CardGrid>
-	<Card title="Collections" icon="document">
-		Learn about [field types and validation](/concepts/collections/).
-	</Card>
-	<Card title="Admin Panel" icon="setting">
-		Explore the [admin architecture](/concepts/admin-panel/).
-	</Card>
-	<Card title="Seeding" icon="open-book">
-		Set up sites with [seed files](/themes/seed-files/).
-	</Card>
-</CardGrid>
+## TypeScript declarations
+
+EmDash can generate TypeScript declarations from the model in the database. The declarations add
+your collection names and field shapes to the public query functions, so a query for `posts`
+returns entries whose `data.title`, `data.content`, and other fields are known to TypeScript.
+
+During local development, the Astro integration writes `emdash-env.d.ts` and refreshes it after
+schema changes. The file is generated output; edit the content model rather than the declaration.
+Remote workflows can run `emdash types` to write `.emdash/types.ts` from the selected EmDash site.
+Regenerate that file after changing the model it represents.
+
+Generated types help code match the current schema, but they do not migrate stored content. A model
+change and any required content migration remain separate operations.
+
+## Related concepts
+
+Read [Collections and fields](/concepts/collections/) for collection features and field choices. Read
+[Admin panel](/concepts/admin-panel/) for the editor and permission model.

@@ -8,7 +8,9 @@
 import type { Kysely } from "kysely";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
+import { findTaxonomyStructure } from "../../src/database/repositories/taxonomy-def.js";
 import type { Database } from "../../src/database/types.js";
+import { setI18nConfig } from "../../src/i18n/config.js";
 import { applySeed } from "../../src/seed/apply.js";
 import type { SeedFile } from "../../src/seed/types.js";
 import { setupTestDatabase, teardownTestDatabase } from "../utils/test-db.js";
@@ -128,6 +130,7 @@ describe("applySeed onConflict modes", () => {
 	});
 
 	afterEach(async () => {
+		setI18nConfig(null);
 		await teardownTestDatabase(db);
 	});
 
@@ -184,6 +187,148 @@ describe("applySeed onConflict modes", () => {
 			expect(result.content.updated).toBe(0);
 		});
 
+		it("applies the seed to a built-in taxonomy nobody has changed", async () => {
+			const seed = createTestSeed({
+				taxonomies: [
+					{
+						name: "tag",
+						label: "Topics",
+						labelSingular: "Topic",
+						hierarchical: false,
+						collections: ["posts"],
+					},
+					{ name: "category", label: "Sections", hierarchical: true, collections: ["posts"] },
+				],
+			});
+
+			const result = await applySeed(db, seed);
+
+			const defs = await db
+				.selectFrom("_emdash_taxonomy_defs")
+				.select(["name", "label", "label_singular"])
+				.orderBy("name")
+				.execute();
+			expect(defs).toEqual([
+				{ name: "category", label: "Sections", label_singular: null },
+				{ name: "tag", label: "Topics", label_singular: "Topic" },
+			]);
+			expect(result.taxonomies.skipped).toBe(0);
+		});
+
+		it("applies the seed's structure to a built-in taxonomy nobody has changed", async () => {
+			const seed = createTestSeed({
+				taxonomies: [
+					{ name: "tag", label: "Topics", hierarchical: true, collections: ["posts", "pages"] },
+				],
+			});
+
+			await applySeed(db, seed);
+
+			const structure = await findTaxonomyStructure(db, "tag");
+			expect(structure).toMatchObject({ hierarchical: true, collections: ["posts", "pages"] });
+		});
+
+		it("applies the seed's structure to a built-in taxonomy nobody has changed from a site in another locale", async () => {
+			setI18nConfig({ defaultLocale: "de", locales: ["de", "en"] });
+			const seed = createTestSeed({
+				taxonomies: [
+					{
+						name: "tag",
+						label: "Schlagwörter",
+						hierarchical: true,
+						collections: ["posts", "pages"],
+					},
+				],
+			});
+
+			await applySeed(db, seed);
+
+			const structure = await findTaxonomyStructure(db, "tag");
+			expect(structure).toMatchObject({ hierarchical: true, collections: ["posts", "pages"] });
+		});
+
+		it("replaces a built-in's label in its own locale after an entry in another locale changed the structure", async () => {
+			setI18nConfig({ defaultLocale: "de", locales: ["de", "en"] });
+			const seed = createTestSeed({
+				taxonomies: [
+					{
+						id: "tag:de",
+						name: "tag",
+						label: "Schlagwörter",
+						hierarchical: true,
+						collections: ["posts", "pages"],
+					},
+					{ name: "tag", label: "Topics", locale: "en", translationOf: "tag:de" },
+				],
+			});
+
+			await applySeed(db, seed);
+
+			const en = await db
+				.selectFrom("_emdash_taxonomy_defs")
+				.select("label")
+				.where("name", "=", "tag")
+				.where("locale", "=", "en")
+				.executeTakeFirst();
+			expect(en?.label).toBe("Topics");
+		});
+
+		it("applies a translation's terms with the structure its source entry writes later in the file", async () => {
+			const seed = createTestSeed({
+				taxonomies: [
+					{
+						name: "tag",
+						label: "Etiquetas",
+						locale: "es",
+						translationOf: "tag:en",
+						terms: [
+							{ slug: "noticias", label: "Noticias" },
+							{ slug: "local", label: "Local", parent: "noticias" },
+						],
+					},
+					{
+						id: "tag:en",
+						name: "tag",
+						label: "Topics",
+						hierarchical: true,
+						collections: ["posts"],
+					},
+				],
+			});
+
+			await applySeed(db, seed, { includeContent: true });
+
+			const terms = await db
+				.selectFrom("taxonomies")
+				.select(["id", "slug", "parent_id"])
+				.where("name", "=", "tag")
+				.where("locale", "=", "es")
+				.execute();
+			const parent = terms.find((term) => term.slug === "noticias");
+			expect(terms.find((term) => term.slug === "local")?.parent_id).toBe(parent?.id);
+		});
+
+		it("skips a built-in taxonomy the site has changed", async () => {
+			await db
+				.updateTable("_emdash_taxonomy_defs")
+				.set({ label: "Keywords" })
+				.where("name", "=", "tag")
+				.execute();
+			const seed = createTestSeed({
+				taxonomies: [{ name: "tag", label: "Topics", hierarchical: false, collections: ["posts"] }],
+			});
+
+			const result = await applySeed(db, seed);
+
+			const tag = await db
+				.selectFrom("_emdash_taxonomy_defs")
+				.select("label")
+				.where("name", "=", "tag")
+				.executeTakeFirstOrThrow();
+			expect(tag.label).toBe("Keywords");
+			expect(result.taxonomies.skipped).toBe(1);
+		});
+
 		it("defaults to skip when onConflict is not specified", async () => {
 			const seed = createTestSeed();
 			await applySeed(db, seed, { includeContent: true });
@@ -219,6 +364,58 @@ describe("applySeed onConflict modes", () => {
 				.executeTakeFirst();
 			expect(row?.label).toBe("Blog Posts");
 			expect(row?.label_singular).toBe("Blog Post");
+		});
+
+		it("applies a same-affinity field type change (#1397)", async () => {
+			const seed = createTestSeed();
+			await applySeed(db, seed, { includeContent: true });
+
+			// title: string (TEXT) -> slug (TEXT). Same column affinity, so the
+			// type change persists rather than being silently dropped.
+			const changed = createTestSeed();
+			changed.collections![0]!.fields![0]!.type = "slug";
+
+			const result = await applySeed(db, changed, {
+				includeContent: true,
+				onConflict: "update",
+			});
+			expect(result.fields.updated).toBe(2);
+
+			const row = await db
+				.selectFrom("_emdash_fields")
+				.innerJoin("_emdash_collections", "_emdash_collections.id", "_emdash_fields.collection_id")
+				.select(["_emdash_fields.type as type", "_emdash_fields.column_type as columnType"])
+				.where("_emdash_collections.slug", "=", "posts")
+				.where("_emdash_fields.slug", "=", "title")
+				.executeTakeFirst();
+			expect(row?.type).toBe("slug");
+			expect(row?.columnType).toBe("TEXT");
+		});
+
+		it("rejects an affinity-changing field type change instead of silently dropping it (#1397)", async () => {
+			const seed = createTestSeed();
+			await applySeed(db, seed, { includeContent: true });
+
+			// body: text (TEXT) -> portableText (JSON) changes the physical column
+			// type. Re-seeding must fail loudly rather than report success while
+			// leaving _emdash_fields.type/column_type stale.
+			const changed = createTestSeed();
+			changed.collections![0]!.fields![1]!.type = "portableText";
+
+			await expect(
+				applySeed(db, changed, { includeContent: true, onConflict: "update" }),
+			).rejects.toThrow(/column type/i);
+
+			// Stored metadata is untouched (no silent rewrite).
+			const row = await db
+				.selectFrom("_emdash_fields")
+				.innerJoin("_emdash_collections", "_emdash_collections.id", "_emdash_fields.collection_id")
+				.select(["_emdash_fields.type as type", "_emdash_fields.column_type as columnType"])
+				.where("_emdash_collections.slug", "=", "posts")
+				.where("_emdash_fields.slug", "=", "body")
+				.executeTakeFirst();
+			expect(row?.type).toBe("text");
+			expect(row?.columnType).toBe("TEXT");
 		});
 
 		it("updates existing bylines", async () => {
@@ -325,14 +522,29 @@ describe("applySeed onConflict modes", () => {
 			).rejects.toThrow('Conflict: collection "posts" already exists');
 		});
 
-		it("throws on existing byline", async () => {
-			// Seed without collections to get past collections step
-			const seed = createTestSeed({ collections: [] });
-			await applySeed(db, seed);
+		it("does not treat a built-in taxonomy nobody has changed as a conflict", async () => {
+			const seed = createTestSeed({
+				taxonomies: [{ name: "tag", label: "Topics", hierarchical: false, collections: ["posts"] }],
+			});
 
-			await expect(applySeed(db, seed, { onConflict: "error" })).rejects.toThrow(
-				'Conflict: byline "jane-doe" already exists',
-			);
+			await applySeed(db, seed, { onConflict: "error" });
+
+			const tag = await db
+				.selectFrom("_emdash_taxonomy_defs")
+				.select("label")
+				.where("name", "=", "tag")
+				.executeTakeFirstOrThrow();
+			expect(tag.label).toBe("Topics");
+		});
+
+		it("throws on existing byline", async () => {
+			// Seed without collections (and their content) to get past those steps
+			const seed = createTestSeed({ collections: [], content: {} });
+			await applySeed(db, seed, { includeContent: true });
+
+			await expect(
+				applySeed(db, seed, { includeContent: true, onConflict: "error" }),
+			).rejects.toThrow('Conflict: byline "jane-doe" already exists');
 		});
 
 		it("throws on existing redirect", async () => {

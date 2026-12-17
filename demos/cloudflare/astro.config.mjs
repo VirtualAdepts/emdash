@@ -1,17 +1,18 @@
 // @ts-check
 import cloudflare from "@astrojs/cloudflare";
+import { cacheCloudflare } from "@astrojs/cloudflare/cache";
 import react from "@astrojs/react";
 import {
 	d1,
 	r2,
 	access,
 	sandbox,
-	cloudflareCache,
 	cloudflareImages,
 	cloudflareStream,
 } from "@emdash-cms/cloudflare";
+import { aiSearch } from "@emdash-cms/plugin-ai-search";
 import { formsPlugin } from "@emdash-cms/plugin-forms";
-import { webhookNotifierPlugin } from "@emdash-cms/plugin-webhook-notifier";
+import webhookNotifier from "@emdash-cms/plugin-webhook-notifier";
 import { defineConfig, fontProviders } from "astro/config";
 import emdash from "emdash/astro";
 
@@ -36,14 +37,14 @@ export default defineConfig({
 	integrations: [
 		react(),
 		emdash({
-			// D1 database - binding name must match wrangler.jsonc
+			// D1 database - binding name must match cloudflare.config.ts
 			// session: "auto" enables read replicas (nearest replica for anon,
 			// bookmark-based consistency for authenticated users)
 			database: d1({ binding: "DB", session: "auto" }),
 			// R2 storage for media
 			storage: r2({ binding: "MEDIA" }),
 			// Cloudflare Access authentication
-			// Reads CF_ACCESS_AUDIENCE from env (wrangler secret or .dev.vars)
+			// Reads CF_ACCESS_AUDIENCE from env (Cloudflare Worker secret or .env)
 			auth: access({
 				teamDomain: "cloudflare-cto.cloudflareaccess.com",
 				autoProvision: true,
@@ -72,35 +73,43 @@ export default defineConfig({
 			plugins: [
 				// Test plugin that exercises all v2 APIs
 				formsPlugin(),
+				aiSearch({
+					// cloudflare.config.ts `worker.env` `bindings.aiSearchNamespace(...)` binding name.
+					binding: "AI_SEARCH",
+					// Instance the plugin creates and owns inside the namespace.
+					instance: "emdash-demo",
+				}),
 			],
 			// Sandboxed plugins (run in isolated workers)
-			sandboxed: [webhookNotifierPlugin()],
+			sandboxed: [webhookNotifier],
 			// Sandbox runner for Cloudflare
 			sandboxRunner: sandbox(),
 			// Plugin marketplace
 			marketplace: "https://marketplace.emdashcms.com",
 		}),
 	],
-	experimental: {
-		cache: {
-			provider: cloudflareCache(),
+	// Preferred edge HTML cache: native Workers Caching via the Astro Cloudflare
+	// adapter. Pair with `cache: { enabled: true }` in cloudflare.config.ts (the
+	// adapter also injects that when this provider is detected). Invalidation is
+	// `cache.purge()` from cloudflare:workers (no CF_ZONE_ID or API token).
+	cache: {
+		provider: cacheCloudflare(),
+	},
+	routeRules: {
+		"/": {
+			maxAge: 3_600,
+			swr: 864_000,
 		},
-		routeRules: {
-			"/": {
-				maxAge: 3_600,
-				swr: 864_000,
-			},
-			"/[...slug]": {
-				maxAge: 3_600,
-				swr: 864_000,
-			},
+		"/[...slug]": {
+			maxAge: 3_600,
+			swr: 864_000,
 		},
 	},
 	fonts: [
 		{
 			provider: fontProviders.google(),
 			name: "Inter",
-			cssVariable: "--font-sans",
+			cssVariable: "--font-body",
 			weights: [400, 500, 600, 700],
 			fallbacks: ["sans-serif"],
 		},

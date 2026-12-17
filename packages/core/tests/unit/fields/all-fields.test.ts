@@ -249,6 +249,9 @@ describe("Field Types", () => {
 				height: 1080,
 			};
 			expect(() => field.schema.parse(validImage)).not.toThrow();
+			// Missing the required `id` must be rejected; local images may omit `src`.
+			expect(() => field.schema.parse({ alt: "no id" })).toThrow();
+			expect(() => field.schema.parse("not-an-object")).toThrow();
 		});
 	});
 
@@ -269,6 +272,9 @@ describe("Field Types", () => {
 				size: 1024000,
 			};
 			expect(() => field.schema.parse(validFile)).not.toThrow();
+			expect(() => field.schema.parse({ id: "file-123" })).not.toThrow();
+			expect(() => field.schema.parse({ filename: "missing-id.pdf" })).toThrow();
+			expect(() => field.schema.parse("not-an-object")).toThrow();
 		});
 	});
 
@@ -343,6 +349,9 @@ describe("Field Types", () => {
 				},
 			];
 			expect(() => field.schema.parse(blocks)).not.toThrow();
+			// Must be an array of blocks, each with `_type` and `_key`.
+			expect(() => field.schema.parse("not-an-array")).toThrow();
+			expect(() => field.schema.parse([{ _type: "block" }])).toThrow();
 		});
 	});
 });

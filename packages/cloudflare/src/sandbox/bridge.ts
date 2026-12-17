@@ -1,48 +1,96 @@
 /**
  * PluginBridge WorkerEntrypoint
  *
- * Provides controlled access to database operations for sandboxed plugins.
- * The sandbox gets a SERVICE BINDING to this entrypoint, not direct DB access.
- * All operations are validated and scoped to the plugin.
- *
+ * Provides the context API to sandboxed plugins over Workers RPC. The
+ * sandbox gets a SERVICE BINDING to this entrypoint, not direct DB access.
+ * Each method passes its arguments to core's shared plugin operation
+ * dispatcher, which checks the operation's capability and scopes the
+ * operation to the plugin.
  */
 
 import { WorkerEntrypoint } from "cloudflare:workers";
-import type { SandboxEmailSendCallback } from "emdash";
-import { ulid } from "emdash";
+import type {
+	ContentActionCallbacks,
+	DatabaseDescriptor,
+	I18nConfig,
+	SandboxCommentModerateCallback,
+	SandboxContentCreateCallback,
+	SandboxEmailSendCallback,
+	Storage,
+	TaxonomyAccessWithWrite,
+} from "emdash";
+import type { SettingField } from "emdash/internal/plugins/host";
+import type { PluginOperationName } from "emdash/internal/plugins/operations";
+import {
+	createPluginSecretRedactor,
+	type PluginSecretRedactor,
+} from "emdash/plugins/secret-redactor";
 
-/** Regex to validate collection names (prevent SQL injection) */
-const COLLECTION_NAME_REGEX = /^[a-z][a-z0-9_]*$/;
+import type { CloudflareHostEnv } from "./bridge-host.js";
 
-/** Regex to validate file extensions (simple alphanumeric, 1-10 chars) */
-const FILE_EXT_REGEX = /^\.[a-z0-9]{1,10}$/i;
+let bridgeHostPromise: Promise<typeof import("./bridge-host.js")> | undefined;
 
-/** System columns that plugins cannot directly write to */
-const SYSTEM_COLUMNS = new Set([
-	"id",
-	"slug",
-	"status",
-	"author_id",
-	"created_at",
-	"updated_at",
-	"published_at",
-	"scheduled_at",
-	"deleted_at",
-	"version",
-	"live_revision_id",
-	"draft_revision_id",
-]);
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+	return value !== null && typeof value === "object" && !Array.isArray(value);
+}
 
-/**
- * Module-level email send callback.
- *
- * The bridge runs in the host process (same worker), so we can use a
- * module-level callback that the runner sets before creating bridge bindings.
- * This avoids the need to pass non-serializable functions through props.
- *
- * @see runner.ts setEmailSendCallback()
- */
+/** A plugin's options argument, where a value that is not an object means no options. */
+function optionsObject(value: unknown): Record<string, unknown> {
+	return isPlainRecord(value) ? value : {};
+}
+
+function loadBridgeHost(): Promise<typeof import("./bridge-host.js")> {
+	bridgeHostPromise ??= import("./bridge-host.js");
+	return bridgeHostPromise;
+}
+
+// The bridge can run in a different isolate than the one that set this callback.
+// emailSend starts EmDash locally when the callback is missing.
 let emailSendCallback: SandboxEmailSendCallback | null = null;
+const CONTENT_CREATE_CALLBACKS_KEY = Symbol.for("emdash:sandbox-content-create-callbacks");
+const TAXONOMY_WRITE_CALLBACKS_KEY = Symbol.for("emdash:sandbox-taxonomy-write-callbacks");
+const CONTENT_ACTION_CALLBACKS_KEY = Symbol.for("emdash:sandbox-content-action-callbacks");
+let cronRescheduleCallback: (() => void) | null = null;
+let cronNowCallback: (() => Date) | null = null;
+let commentModerateCallback: SandboxCommentModerateCallback | null = null;
+const httpFetchCallbacks = new Map<string, typeof globalThis.fetch>();
+const mediaStorageCallbacks = new Map<string, Pick<Storage, "download">>();
+
+function contentCreateCallbacks(): Map<string, SandboxContentCreateCallback> {
+	const store = globalThis as Record<symbol, unknown>;
+	const existing = store[CONTENT_CREATE_CALLBACKS_KEY];
+	if (existing instanceof Map) {
+		// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- this private Symbol stores only callback maps created below
+		return existing as Map<string, SandboxContentCreateCallback>;
+	}
+	const callbacks = new Map<string, SandboxContentCreateCallback>();
+	store[CONTENT_CREATE_CALLBACKS_KEY] = callbacks;
+	return callbacks;
+}
+
+function taxonomyWriteCallbacks(): Map<string, TaxonomyAccessWithWrite> {
+	const store = globalThis as Record<symbol, unknown>;
+	const existing = store[TAXONOMY_WRITE_CALLBACKS_KEY];
+	if (existing instanceof Map) {
+		// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- this private Symbol stores only callback maps created below
+		return existing as Map<string, TaxonomyAccessWithWrite>;
+	}
+	const callbacks = new Map<string, TaxonomyAccessWithWrite>();
+	store[TAXONOMY_WRITE_CALLBACKS_KEY] = callbacks;
+	return callbacks;
+}
+
+function contentActionCallbacks(): Map<string, ContentActionCallbacks> {
+	const store = globalThis as Record<symbol, unknown>;
+	const existing = store[CONTENT_ACTION_CALLBACKS_KEY];
+	if (existing instanceof Map) {
+		// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- this private Symbol stores only callback maps created below
+		return existing as Map<string, ContentActionCallbacks>;
+	}
+	const callbacks = new Map<string, ContentActionCallbacks>();
+	store[CONTENT_ACTION_CALLBACKS_KEY] = callbacks;
+	return callbacks;
+}
 
 /**
  * Set the email send callback for all bridge instances.
@@ -52,69 +100,83 @@ export function setEmailSendCallback(callback: SandboxEmailSendCallback | null):
 	emailSendCallback = callback;
 }
 
-/**
- * Serialize a value for D1 storage.
- * Mirrors core's serializeValue: objects/arrays → JSON strings,
- * booleans → 0/1, null/undefined → null, everything else passthrough.
- */
-function serializeValue(value: unknown): unknown {
-	if (value === null || value === undefined) return null;
-	if (typeof value === "boolean") return value ? 1 : 0;
-	if (typeof value === "object") return JSON.stringify(value);
-	return value;
+export function setContentCreateCallback(
+	runtimeId: string,
+	callback: SandboxContentCreateCallback | null,
+): void {
+	if (callback) contentCreateCallbacks().set(runtimeId, callback);
+	else contentCreateCallbacks().delete(runtimeId);
 }
 
-/**
- * Deserialize a row from D1 into a content response shape.
- * Extracts system columns and bundles remaining columns into data.
- */
-/**
- * Deserialize a row from D1 into a ContentItem matching core's plugin API.
- * Extracts system columns, deserializes JSON fields, and returns the
- * canonical shape: { id, type, data, createdAt, updatedAt }.
- */
-function rowToContentItem(
-	collection: string,
-	row: Record<string, unknown>,
-): {
-	id: string;
-	type: string;
-	data: Record<string, unknown>;
-	createdAt: string;
-	updatedAt: string;
-} {
-	const data: Record<string, unknown> = {};
-	for (const [key, value] of Object.entries(row)) {
-		if (!SYSTEM_COLUMNS.has(key)) {
-			// Attempt to parse JSON strings back to objects
-			if (typeof value === "string" && (value.startsWith("{") || value.startsWith("["))) {
-				try {
-					data[key] = JSON.parse(value);
-				} catch {
-					data[key] = value;
-				}
-			} else if (value !== null) {
-				data[key] = value;
-			}
-		}
-	}
+export function setContentActionsCallback(
+	runtimeId: string,
+	callback: ContentActionCallbacks | null,
+): void {
+	if (callback) contentActionCallbacks().set(runtimeId, callback);
+	else contentActionCallbacks().delete(runtimeId);
+}
 
-	return {
-		id: typeof row.id === "string" ? row.id : String(row.id),
-		type: collection,
-		data,
-		createdAt: typeof row.created_at === "string" ? row.created_at : new Date().toISOString(),
-		updatedAt: typeof row.updated_at === "string" ? row.updated_at : new Date().toISOString(),
-	};
+export function beginContentActionCallbacks(
+	runtimeId: string,
+	pluginId: string,
+	invocationId: string,
+	invalidateContentCache?: (tags: string[]) => Promise<void>,
+	hookName?: string,
+): void {
+	contentActionCallbacks()
+		.get(runtimeId)
+		?.begin?.(pluginId, invocationId, invalidateContentCache, hookName);
+}
+
+export function flushContentActionCallbacks(
+	runtimeId: string,
+	pluginId: string,
+	invocationId: string,
+	final: boolean,
+): Promise<void> {
+	return (
+		contentActionCallbacks().get(runtimeId)?.flush(pluginId, invocationId, final) ??
+		Promise.resolve()
+	);
+}
+
+export function setCronRescheduleCallback(callback: (() => void) | null): void {
+	cronRescheduleCallback = callback;
+}
+
+export function setCronNowCallback(callback: (() => Date) | null): void {
+	cronNowCallback = callback;
+}
+
+export function setCommentModerateCallback(callback: SandboxCommentModerateCallback | null): void {
+	commentModerateCallback = callback;
+}
+
+export function setMediaStorageCallback(
+	key: string,
+	storage: Pick<Storage, "download"> | null,
+): void {
+	if (storage) mediaStorageCallbacks.set(key, storage);
+	else mediaStorageCallbacks.delete(key);
+}
+
+export function setTaxonomyWriteCallback(
+	runtimeId: string,
+	callback: TaxonomyAccessWithWrite | null,
+): void {
+	if (callback) taxonomyWriteCallbacks().set(runtimeId, callback);
+	else taxonomyWriteCallbacks().delete(runtimeId);
+}
+
+export function setHttpFetchCallback(key: string, callback: typeof globalThis.fetch | null): void {
+	if (callback) httpFetchCallbacks.set(key, callback);
+	else httpFetchCallbacks.delete(key);
 }
 
 /**
  * Environment bindings required by PluginBridge
  */
-export interface PluginBridgeEnv {
-	DB: D1Database;
-	MEDIA?: R2Bucket;
-}
+export type PluginBridgeEnv = CloudflareHostEnv;
 
 /**
  * Props passed to the bridge via ctx.props when creating the loopback binding
@@ -122,887 +184,477 @@ export interface PluginBridgeEnv {
 export interface PluginBridgeProps {
 	pluginId: string;
 	pluginVersion: string;
+	database?: DatabaseDescriptor;
 	capabilities: string[];
 	allowedHosts: string[];
 	storageCollections: string[];
+	contentCreateRuntimeId?: string;
+	contentActionsRuntimeId?: string;
+	taxonomyWriteRuntimeId?: string;
+	i18nConfig?: I18nConfig | null;
+	siteInfo?: {
+		name: string;
+		url: string;
+		locale: string;
+		trailingSlash?: "always" | "never" | "ignore";
+	};
+	httpFetchKey?: string;
+	mediaStorageKey?: string;
+	/** Per-collection storage config (matches manifest.storage entries) */
+	storageConfig?: Record<
+		string,
+		{ indexes?: Array<string | string[]>; uniqueIndexes?: Array<string | string[]> }
+	>;
+	settingsSchema?: Record<string, SettingField>;
 }
 
 /**
  * PluginBridge WorkerEntrypoint
  *
- * Provides the context API to sandboxed plugins via RPC.
- * All methods validate capabilities and scope operations to the plugin.
- *
  * Usage:
  * 1. Export this class from your worker entrypoint
  * 2. Sandboxed plugins get a binding to it via ctx.exports.PluginBridge({...})
- * 3. Plugins call bridge methods which validate and proxy to the database
+ * 3. Plugins call bridge methods, which run the matching plugin operation
+ *
+ * Workers RPC lets the plugin call every method on this class's prototype.
+ * Internal helpers and state must be ECMAScript-private (`#name`): TypeScript's
+ * `private` is erased at build time and stays callable through the binding.
  */
 export class PluginBridge extends WorkerEntrypoint<PluginBridgeEnv, PluginBridgeProps> {
-	// =========================================================================
-	// KV Operations - scoped to plugin namespace
-	// =========================================================================
-
-	/**
-	 * KV operations use _plugin_storage with a special "__kv" collection.
-	 * This provides consistent storage across sandboxed and non-sandboxed modes.
-	 */
-	async kvGet(key: string): Promise<unknown> {
-		const { pluginId } = this.ctx.props;
-		const result = await this.env.DB.prepare(
-			"SELECT data FROM _plugin_storage WHERE plugin_id = ? AND collection = '__kv' AND id = ?",
-		)
-			.bind(pluginId, key)
-			.first<{ data: string }>();
-		if (!result) return null;
-		try {
-			return JSON.parse(result.data);
-		} catch {
-			return result.data;
-		}
-	}
-
-	async kvSet(key: string, value: unknown): Promise<void> {
-		const { pluginId } = this.ctx.props;
-		await this.env.DB.prepare(
-			"INSERT OR REPLACE INTO _plugin_storage (plugin_id, collection, id, data, updated_at) VALUES (?, '__kv', ?, ?, datetime('now'))",
-		)
-			.bind(pluginId, key, JSON.stringify(value))
-			.run();
-	}
-
-	async kvDelete(key: string): Promise<boolean> {
-		const { pluginId } = this.ctx.props;
-		const result = await this.env.DB.prepare(
-			"DELETE FROM _plugin_storage WHERE plugin_id = ? AND collection = '__kv' AND id = ?",
-		)
-			.bind(pluginId, key)
-			.run();
-		return (result.meta?.changes ?? 0) > 0;
-	}
-
-	async kvList(prefix: string = ""): Promise<Array<{ key: string; value: unknown }>> {
-		const { pluginId } = this.ctx.props;
-		const results = await this.env.DB.prepare(
-			"SELECT id, data FROM _plugin_storage WHERE plugin_id = ? AND collection = '__kv' AND id LIKE ?",
-		)
-			.bind(pluginId, prefix + "%")
-			.all<{ id: string; data: string }>();
-
-		return (results.results ?? []).map((row) => ({
-			key: row.id,
-			value: JSON.parse(row.data),
-		}));
-	}
-
-	// =========================================================================
-	// Storage Operations - scoped to plugin + collection validation
-	// =========================================================================
-
-	async storageGet(collection: string, id: string): Promise<unknown> {
-		const { pluginId, storageCollections } = this.ctx.props;
-		if (!storageCollections.includes(collection)) {
-			throw new Error(`Storage collection not declared: ${collection}`);
-		}
-		const result = await this.env.DB.prepare(
-			"SELECT data FROM _plugin_storage WHERE plugin_id = ? AND collection = ? AND id = ?",
-		)
-			.bind(pluginId, collection, id)
-			.first<{ data: string }>();
-		if (!result) return null;
-		return JSON.parse(result.data);
-	}
-
-	async storagePut(collection: string, id: string, data: unknown): Promise<void> {
-		const { pluginId, storageCollections } = this.ctx.props;
-		if (!storageCollections.includes(collection)) {
-			throw new Error(`Storage collection not declared: ${collection}`);
-		}
-		await this.env.DB.prepare(
-			"INSERT OR REPLACE INTO _plugin_storage (plugin_id, collection, id, data, updated_at) VALUES (?, ?, ?, ?, datetime('now'))",
-		)
-			.bind(pluginId, collection, id, JSON.stringify(data))
-			.run();
-	}
-
-	async storageDelete(collection: string, id: string): Promise<boolean> {
-		const { pluginId, storageCollections } = this.ctx.props;
-		if (!storageCollections.includes(collection)) {
-			throw new Error(`Storage collection not declared: ${collection}`);
-		}
-		const result = await this.env.DB.prepare(
-			"DELETE FROM _plugin_storage WHERE plugin_id = ? AND collection = ? AND id = ?",
-		)
-			.bind(pluginId, collection, id)
-			.run();
-		return (result.meta?.changes ?? 0) > 0;
-	}
-
-	async storageQuery(
-		collection: string,
-		opts: { limit?: number; cursor?: string } = {},
-	): Promise<{
-		items: Array<{ id: string; data: unknown }>;
-		hasMore: boolean;
-		cursor?: string;
-	}> {
-		const { pluginId, storageCollections } = this.ctx.props;
-		if (!storageCollections.includes(collection)) {
-			throw new Error(`Storage collection not declared: ${collection}`);
-		}
-		const limit = Math.min(opts.limit ?? 50, 1000);
-		const results = await this.env.DB.prepare(
-			"SELECT id, data FROM _plugin_storage WHERE plugin_id = ? AND collection = ? LIMIT ?",
-		)
-			.bind(pluginId, collection, limit + 1)
-			.all<{ id: string; data: string }>();
-
-		const items = (results.results ?? []).slice(0, limit).map((row) => ({
-			id: row.id,
-			data: JSON.parse(row.data),
-		}));
-		return {
-			items,
-			hasMore: (results.results ?? []).length > limit,
-			cursor: items.length > 0 ? items.at(-1)!.id : undefined,
-		};
-	}
-
-	async storageCount(collection: string): Promise<number> {
-		const { pluginId, storageCollections } = this.ctx.props;
-		if (!storageCollections.includes(collection)) {
-			throw new Error(`Storage collection not declared: ${collection}`);
-		}
-		const result = await this.env.DB.prepare(
-			"SELECT COUNT(*) as count FROM _plugin_storage WHERE plugin_id = ? AND collection = ?",
-		)
-			.bind(pluginId, collection)
-			.first<{ count: number }>();
-		return result?.count ?? 0;
-	}
-
-	async storageGetMany(collection: string, ids: string[]): Promise<Map<string, unknown>> {
-		const { pluginId, storageCollections } = this.ctx.props;
-		if (!storageCollections.includes(collection)) {
-			throw new Error(`Storage collection not declared: ${collection}`);
-		}
-		if (ids.length === 0) return new Map();
-
-		const placeholders = ids.map(() => "?").join(",");
-		const results = await this.env.DB.prepare(
-			`SELECT id, data FROM _plugin_storage WHERE plugin_id = ? AND collection = ? AND id IN (${placeholders})`,
-		)
-			.bind(pluginId, collection, ...ids)
-			.all<{ id: string; data: string }>();
-
-		const map = new Map<string, unknown>();
-		for (const row of results.results ?? []) {
-			map.set(row.id, JSON.parse(row.data));
-		}
-		return map;
-	}
-
-	async storagePutMany(
-		collection: string,
-		items: Array<{ id: string; data: unknown }>,
-	): Promise<void> {
-		const { pluginId, storageCollections } = this.ctx.props;
-		if (!storageCollections.includes(collection)) {
-			throw new Error(`Storage collection not declared: ${collection}`);
-		}
-		if (items.length === 0) return;
-
-		// D1 doesn't support batch in prepare, so we do individual inserts
-		// In future, we could use batch API
-		for (const item of items) {
-			await this.env.DB.prepare(
-				"INSERT OR REPLACE INTO _plugin_storage (plugin_id, collection, id, data, updated_at) VALUES (?, ?, ?, ?, datetime('now'))",
-			)
-				.bind(pluginId, collection, item.id, JSON.stringify(item.data))
-				.run();
-		}
-	}
-
-	async storageDeleteMany(collection: string, ids: string[]): Promise<number> {
-		const { pluginId, storageCollections } = this.ctx.props;
-		if (!storageCollections.includes(collection)) {
-			throw new Error(`Storage collection not declared: ${collection}`);
-		}
-		if (ids.length === 0) return 0;
-
-		let deleted = 0;
-		for (const id of ids) {
-			const result = await this.env.DB.prepare(
-				"DELETE FROM _plugin_storage WHERE plugin_id = ? AND collection = ? AND id = ?",
-			)
-				.bind(pluginId, collection, id)
-				.run();
-			deleted += result.meta?.changes ?? 0;
-		}
-		return deleted;
-	}
-
-	// =========================================================================
-	// Content Operations - capability-gated
-	// =========================================================================
-
-	async contentGet(
-		collection: string,
-		id: string,
-	): Promise<{
-		id: string;
-		type: string;
-		data: Record<string, unknown>;
-		createdAt: string;
-		updatedAt: string;
-	} | null> {
-		const { capabilities } = this.ctx.props;
-		if (!capabilities.includes("read:content")) {
-			throw new Error("Missing capability: read:content");
-		}
-		// Validate collection name to prevent SQL injection
-		if (!COLLECTION_NAME_REGEX.test(collection)) {
-			throw new Error(`Invalid collection name: ${collection}`);
-		}
-		try {
-			// Content tables use ec_${collection} naming (no leading underscore)
-			// Exclude soft-deleted items
-			const result = await this.env.DB.prepare(
-				`SELECT * FROM ec_${collection} WHERE id = ? AND deleted_at IS NULL`,
-			)
-				.bind(id)
-				.first();
-			if (!result) return null;
-			return rowToContentItem(collection, result);
-		} catch {
-			return null;
-		}
-	}
-
-	async contentList(
-		collection: string,
-		opts: { limit?: number; cursor?: string } = {},
-	): Promise<{
-		items: Array<{
-			id: string;
-			type: string;
-			data: Record<string, unknown>;
-			createdAt: string;
-			updatedAt: string;
-		}>;
-		cursor?: string;
-		hasMore: boolean;
-	}> {
-		const { capabilities } = this.ctx.props;
-		if (!capabilities.includes("read:content")) {
-			throw new Error("Missing capability: read:content");
-		}
-		// Validate collection name to prevent SQL injection
-		if (!COLLECTION_NAME_REGEX.test(collection)) {
-			throw new Error(`Invalid collection name: ${collection}`);
-		}
-		const limit = Math.min(opts.limit ?? 50, 100);
-		try {
-			// Content tables use ec_${collection} naming (no leading underscore)
-			// Exclude soft-deleted items. Ordered by ULID (id DESC) for deterministic
-			// cursor pagination. ULIDs are time-sortable so this approximates created_at DESC.
-			let sql = `SELECT * FROM ec_${collection} WHERE deleted_at IS NULL`;
-			const params: unknown[] = [];
-
-			if (opts.cursor) {
-				sql += " AND id < ?";
-				params.push(opts.cursor);
-			}
-
-			sql += " ORDER BY id DESC LIMIT ?";
-			params.push(limit + 1);
-
-			const results = await this.env.DB.prepare(sql)
-				.bind(...params)
-				.all();
-
-			const rows = results.results ?? [];
-			const pageRows = rows.slice(0, limit);
-			const items = pageRows.map((row) => rowToContentItem(collection, row));
-			const hasMore = rows.length > limit;
-
-			return {
-				items,
-				cursor: hasMore && items.length > 0 ? items.at(-1)!.id : undefined,
-				hasMore,
-			};
-		} catch {
-			return { items: [], hasMore: false };
-		}
-	}
-
-	async contentCreate(
-		collection: string,
-		data: Record<string, unknown>,
-	): Promise<{
-		id: string;
-		type: string;
-		data: Record<string, unknown>;
-		createdAt: string;
-		updatedAt: string;
-	}> {
-		const { capabilities } = this.ctx.props;
-		if (!capabilities.includes("write:content")) {
-			throw new Error("Missing capability: write:content");
-		}
-		if (!COLLECTION_NAME_REGEX.test(collection)) {
-			throw new Error(`Invalid collection name: ${collection}`);
-		}
-
-		const id = ulid();
-		const now = new Date().toISOString();
-
-		// Build columns and values arrays — quote identifiers to avoid SQL keyword collisions
-		const columns: string[] = [
-			'"id"',
-			'"slug"',
-			'"status"',
-			'"author_id"',
-			'"created_at"',
-			'"updated_at"',
-			'"version"',
-		];
-		const values: unknown[] = [
-			id,
-			typeof data.slug === "string" ? data.slug : null,
-			typeof data.status === "string" ? data.status : "draft",
-			typeof data.author_id === "string" ? data.author_id : null,
-			now,
-			now,
-			1,
-		];
-
-		// Append user data fields (skip system columns, quote identifiers)
-		for (const [key, value] of Object.entries(data)) {
-			if (!SYSTEM_COLUMNS.has(key) && COLLECTION_NAME_REGEX.test(key)) {
-				columns.push(`"${key}"`);
-				values.push(serializeValue(value));
-			}
-		}
-
-		const placeholders = columns.map(() => "?").join(", ");
-		const columnList = columns.join(", ");
-
-		await this.env.DB.prepare(
-			`INSERT INTO ec_${collection} (${columnList}) VALUES (${placeholders})`,
-		)
-			.bind(...values)
-			.run();
-
-		// Re-read the created row
-		const created = await this.env.DB.prepare(
-			`SELECT * FROM ec_${collection} WHERE id = ? AND deleted_at IS NULL`,
-		)
-			.bind(id)
-			.first();
-
-		if (!created) {
-			return { id, type: collection, data: {}, createdAt: now, updatedAt: now };
-		}
-		return rowToContentItem(collection, created);
-	}
-
-	async contentUpdate(
-		collection: string,
-		id: string,
-		data: Record<string, unknown>,
-	): Promise<{
-		id: string;
-		type: string;
-		data: Record<string, unknown>;
-		createdAt: string;
-		updatedAt: string;
-	}> {
-		const { capabilities } = this.ctx.props;
-		if (!capabilities.includes("write:content")) {
-			throw new Error("Missing capability: write:content");
-		}
-		if (!COLLECTION_NAME_REGEX.test(collection)) {
-			throw new Error(`Invalid collection name: ${collection}`);
-		}
-
-		const now = new Date().toISOString();
-		// Quote identifiers to avoid SQL keyword collisions
-		const setClauses: string[] = ['"updated_at" = ?', '"version" = "version" + 1'];
-		const values: unknown[] = [now];
-
-		// System field updates (only if provided)
-		if (typeof data.status === "string") {
-			setClauses.push('"status" = ?');
-			values.push(data.status);
-		}
-		if (data.slug !== undefined) {
-			setClauses.push('"slug" = ?');
-			values.push(typeof data.slug === "string" ? data.slug : null);
-		}
-
-		// User data fields (quote identifiers)
-		for (const [key, value] of Object.entries(data)) {
-			if (!SYSTEM_COLUMNS.has(key) && COLLECTION_NAME_REGEX.test(key)) {
-				setClauses.push(`"${key}" = ?`);
-				values.push(serializeValue(value));
-			}
-		}
-
-		// WHERE clause: match by id and not soft-deleted
-		values.push(id);
-
-		const result = await this.env.DB.prepare(
-			`UPDATE ec_${collection} SET ${setClauses.join(", ")} WHERE "id" = ? AND "deleted_at" IS NULL`,
-		)
-			.bind(...values)
-			.run();
-
-		if ((result.meta?.changes ?? 0) === 0) {
-			throw new Error(`Content not found or deleted: ${collection}/${id}`);
-		}
-
-		// Re-read the updated row (with soft-delete guard)
-		const updated = await this.env.DB.prepare(
-			`SELECT * FROM ec_${collection} WHERE id = ? AND deleted_at IS NULL`,
-		)
-			.bind(id)
-			.first();
-
-		if (!updated) {
-			throw new Error(`Content not found: ${collection}/${id}`);
-		}
-		return rowToContentItem(collection, updated);
-	}
-
-	async contentDelete(collection: string, id: string): Promise<boolean> {
-		const { capabilities } = this.ctx.props;
-		if (!capabilities.includes("write:content")) {
-			throw new Error("Missing capability: write:content");
-		}
-		if (!COLLECTION_NAME_REGEX.test(collection)) {
-			throw new Error(`Invalid collection name: ${collection}`);
-		}
-
-		// Soft-delete: set deleted_at timestamp
-		const now = new Date().toISOString();
-		const result = await this.env.DB.prepare(
-			`UPDATE ec_${collection} SET deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL`,
-		)
-			.bind(now, now, id)
-			.run();
-		return (result.meta?.changes ?? 0) > 0;
-	}
-
-	// =========================================================================
-	// Media Operations - capability-gated
-	// =========================================================================
-
-	async mediaGet(id: string): Promise<{
-		id: string;
-		filename: string;
-		mimeType: string;
-		size: number | null;
-		url: string;
-		createdAt: string;
-	} | null> {
-		const { capabilities } = this.ctx.props;
-		if (!capabilities.includes("read:media")) {
-			throw new Error("Missing capability: read:media");
-		}
-		const result = await this.env.DB.prepare("SELECT * FROM media WHERE id = ?").bind(id).first<{
-			id: string;
-			filename: string;
-			mime_type: string;
-			size: number | null;
-			storage_key: string;
-			created_at: string;
-		}>();
-		if (!result) return null;
-		return {
-			id: result.id,
-			filename: result.filename,
-			mimeType: result.mime_type,
-			size: result.size,
-			url: `/_emdash/api/media/file/${result.storage_key}`,
-			createdAt: result.created_at,
-		};
-	}
-
-	async mediaList(opts: { limit?: number; cursor?: string; mimeType?: string } = {}): Promise<{
-		items: Array<{
-			id: string;
-			filename: string;
-			mimeType: string;
-			size: number | null;
-			url: string;
-			createdAt: string;
-		}>;
-		cursor?: string;
-		hasMore: boolean;
-	}> {
-		const { capabilities } = this.ctx.props;
-		if (!capabilities.includes("read:media")) {
-			throw new Error("Missing capability: read:media");
-		}
-		const limit = Math.min(opts.limit ?? 50, 100);
-		// Only return ready items (matching core's MediaRepository.findMany default)
-		let sql = "SELECT * FROM media WHERE status = 'ready'";
-		const params: unknown[] = [];
-
-		if (opts.mimeType) {
-			sql += " AND mime_type LIKE ?";
-			params.push(opts.mimeType + "%");
-		}
-
-		if (opts.cursor) {
-			sql += " AND id < ?";
-			params.push(opts.cursor);
-		}
-
-		sql += " ORDER BY id DESC LIMIT ?";
-		params.push(limit + 1);
-
-		const results = await this.env.DB.prepare(sql)
-			.bind(...params)
-			.all<{
-				id: string;
-				filename: string;
-				mime_type: string;
-				size: number | null;
-				storage_key: string;
-				created_at: string;
-			}>();
-
-		const rows = results.results ?? [];
-		const pageRows = rows.slice(0, limit);
-		const items = pageRows.map((row) => ({
-			id: row.id,
-			filename: row.filename,
-			mimeType: row.mime_type,
-			size: row.size,
-			url: `/_emdash/api/media/file/${row.storage_key}`,
-			createdAt: row.created_at,
-		}));
-		const hasMore = rows.length > limit;
-
-		return {
-			items,
-			cursor: hasMore && items.length > 0 ? items.at(-1)!.id : undefined,
-			hasMore,
-		};
-	}
-
-	/**
-	 * Create a pending media record and write bytes directly to R2.
-	 *
-	 * Unlike the admin UI flow (presigned URL → client PUT → confirm), sandboxed
-	 * plugins are network-isolated and can't make external requests. The bridge
-	 * accepts the file bytes directly and writes them to storage.
-	 *
-	 * Returns the media ID, storage key, and confirm URL. The plugin should
-	 * call the confirm endpoint after this to finalize the record.
-	 */
-	async mediaUpload(
-		filename: string,
-		contentType: string,
-		bytes: ArrayBuffer,
-	): Promise<{ mediaId: string; storageKey: string; url: string }> {
-		const { capabilities } = this.ctx.props;
-		if (!capabilities.includes("write:media")) {
-			throw new Error("Missing capability: write:media");
-		}
-
-		if (!this.env.MEDIA) {
-			throw new Error("Media storage (R2) not configured. Add MEDIA binding to wrangler config.");
-		}
-
-		// Validate MIME type — only allow image, video, audio, and PDF
-		const ALLOWED_MIME_PREFIXES = ["image/", "video/", "audio/", "application/pdf"];
-		if (!ALLOWED_MIME_PREFIXES.some((prefix) => contentType.startsWith(prefix))) {
-			throw new Error(
-				`Unsupported content type: ${contentType}. Allowed: image/*, video/*, audio/*, application/pdf`,
-			);
-		}
-
-		const mediaId = ulid();
-		// Derive extension from basename only, validate it's a simple extension
-		const basename = filename.includes("/")
-			? filename.slice(filename.lastIndexOf("/") + 1)
-			: filename;
-		const rawExt = basename.includes(".") ? basename.slice(basename.lastIndexOf(".")) : "";
-		const ext = FILE_EXT_REGEX.test(rawExt) ? rawExt : "";
-		// Flat storage key matching core convention: ${ulid}${ext}
-		const storageKey = `${mediaId}${ext}`;
-		const now = new Date().toISOString();
-
-		// Write bytes to R2 first, then create DB record.
-		// If DB insert fails, clean up the R2 object to prevent orphans.
-		await this.env.MEDIA.put(storageKey, bytes, {
-			httpMetadata: { contentType },
-		});
-
-		try {
-			// Create confirmed media record with ISO timestamp (matching core)
-			await this.env.DB.prepare(
-				"INSERT INTO media (id, filename, mime_type, size, storage_key, status, created_at) VALUES (?, ?, ?, ?, ?, 'ready', ?)",
-			)
-				.bind(mediaId, filename, contentType, bytes.byteLength, storageKey, now)
-				.run();
-		} catch (error) {
-			// Clean up R2 object on DB failure to prevent orphans
-			try {
-				await this.env.MEDIA.delete(storageKey);
-			} catch {
-				// Best-effort cleanup — log and continue
-				console.warn(`[plugin-bridge] Failed to clean up orphaned R2 object: ${storageKey}`);
-			}
-			throw error;
-		}
-
-		return {
-			mediaId,
-			storageKey,
-			url: `/_emdash/api/media/file/${storageKey}`,
-		};
-	}
-
-	async mediaDelete(id: string): Promise<boolean> {
-		const { capabilities } = this.ctx.props;
-		if (!capabilities.includes("write:media")) {
-			throw new Error("Missing capability: write:media");
-		}
-
-		// Look up the storage key before deleting
-		const media = await this.env.DB.prepare("SELECT storage_key FROM media WHERE id = ?")
-			.bind(id)
-			.first<{ storage_key: string }>();
-
-		if (!media) return false;
-
-		// Delete the DB row
-		const result = await this.env.DB.prepare("DELETE FROM media WHERE id = ?").bind(id).run();
-
-		// Delete from R2 if the binding is available
-		if (this.env.MEDIA && media.storage_key) {
-			try {
-				await this.env.MEDIA.delete(media.storage_key);
-			} catch {
-				// Log but don't fail - the DB row is already deleted
-				console.warn(`[plugin-bridge] Failed to delete R2 object: ${media.storage_key}`);
-			}
-		}
-
-		return (result.meta?.changes ?? 0) > 0;
-	}
-
-	// =========================================================================
-	// Network Operations - capability-gated + host validation
-	// =========================================================================
-
-	async httpFetch(
-		url: string,
-		init?: RequestInit,
-	): Promise<{
-		status: number;
-		headers: Record<string, string>;
-		text: string;
-	}> {
-		const { capabilities, allowedHosts } = this.ctx.props;
-		const hasUnrestricted = capabilities.includes("network:fetch:any");
-		const hasFetch = capabilities.includes("network:fetch") || hasUnrestricted;
-		if (!hasFetch) {
-			throw new Error("Missing capability: network:fetch");
-		}
-
-		if (!hasUnrestricted) {
-			const host = new URL(url).host;
-			if (allowedHosts.length === 0) {
-				throw new Error(
-					`Plugin has no allowed hosts configured. Add hosts to allowedHosts to enable HTTP requests.`,
+	readonly #secretRedactor: PluginSecretRedactor = createPluginSecretRedactor();
+
+	async #run(name: PluginOperationName, args: Record<string, unknown>): Promise<unknown> {
+		const { createCloudflareOperationContext, runCloudflareOperation } = await loadBridgeHost();
+		const props = this.ctx.props;
+		const { withBridgeDb } = await import("./bridge-db.js");
+		return withBridgeDb(
+			props.database,
+			async (db) => {
+				const context = createCloudflareOperationContext(
+					this.env,
+					{
+						pluginId: props.pluginId,
+						capabilities: props.capabilities,
+						allowedHosts: props.allowedHosts,
+						storageCollections: props.storageCollections,
+						storageConfig: props.storageConfig,
+						settingsSchema: props.settingsSchema,
+						secretRedactor: this.#secretRedactor,
+						i18nConfig: props.i18nConfig,
+						siteInfo: props.siteInfo,
+					},
+					{
+						contentCreate: () =>
+							props.contentCreateRuntimeId
+								? (contentCreateCallbacks().get(props.contentCreateRuntimeId) ?? null)
+								: null,
+						contentActions: () =>
+							props.contentActionsRuntimeId
+								? (contentActionCallbacks().get(props.contentActionsRuntimeId) ?? null)
+								: null,
+						taxonomyWrite: () =>
+							props.taxonomyWriteRuntimeId
+								? (taxonomyWriteCallbacks().get(props.taxonomyWriteRuntimeId) ?? null)
+								: null,
+						commentModerate: () => commentModerateCallback,
+						emailSend: () => emailSendCallback,
+						httpFetch: () => {
+							if (!props.httpFetchKey) return undefined;
+							const fetchImpl = httpFetchCallbacks.get(props.httpFetchKey);
+							if (!fetchImpl) throw new Error("Plugin HTTP transport is unavailable");
+							return fetchImpl;
+						},
+						mediaStorage: () =>
+							props.mediaStorageKey
+								? (mediaStorageCallbacks.get(props.mediaStorageKey) ?? null)
+								: null,
+						cronReschedule: () => cronRescheduleCallback?.(),
+						now: cronNowCallback ?? undefined,
+					},
+					db,
+					props.database,
 				);
-			}
-			const allowed = allowedHosts.some((pattern) => {
-				if (pattern.startsWith("*.")) {
-					return host.endsWith(pattern.slice(1)) || host === pattern.slice(2);
-				}
-				return host === pattern;
-			});
-			if (!allowed) {
-				throw new Error(`Host not allowed: ${host}. Allowed: ${allowedHosts.join(", ")}`);
-			}
-		}
+				return runCloudflareOperation(name, args, context);
+			},
+			this.env.DB,
+		);
+	}
 
-		const response = await fetch(url, init);
-		const headers: Record<string, string> = {};
-		response.headers.forEach((value, key) => {
-			headers[key] = value;
+	// =========================================================================
+	// KV
+	// =========================================================================
+
+	kvGet(key: string) {
+		return this.#run("kv/get", { key });
+	}
+
+	kvSet(key: string, value: unknown) {
+		return this.#run("kv/set", { key, value });
+	}
+
+	kvGetVersioned(key: string) {
+		return this.#run("kv/getVersioned", { key });
+	}
+
+	kvCompareAndSet(key: string, expectedRevision: string | null, value: unknown) {
+		return this.#run("kv/compareAndSet", { key, expectedRevision, value });
+	}
+
+	kvCompareAndDelete(key: string, expectedRevision: string) {
+		return this.#run("kv/compareAndDelete", { key, expectedRevision });
+	}
+
+	kvDelete(key: string) {
+		return this.#run("kv/delete", { key });
+	}
+
+	kvList(prefix?: string) {
+		return this.#run("kv/list", { prefix });
+	}
+
+	settingsGet(key: string) {
+		return this.#run("settings/get", { key });
+	}
+
+	settingsSet(key: string, value: unknown) {
+		return this.#run("settings/set", { key, value });
+	}
+
+	settingsGetVersioned(key: string) {
+		return this.#run("settings/getVersioned", { key });
+	}
+
+	settingsCompareAndSet(key: string, expectedRevision: string | null, value: unknown) {
+		return this.#run("settings/compareAndSet", { key, expectedRevision, value });
+	}
+
+	settingsCompareAndDelete(key: string, expectedRevision: string) {
+		return this.#run("settings/compareAndDelete", { key, expectedRevision });
+	}
+
+	settingsDelete(key: string) {
+		return this.#run("settings/delete", { key });
+	}
+
+	settingsList(prefix?: string) {
+		return this.#run("settings/list", { prefix });
+	}
+
+	// =========================================================================
+	// Storage
+	// =========================================================================
+
+	storageGet(collection: string, id: string) {
+		return this.#run("storage/get", { collection, id });
+	}
+
+	storagePut(collection: string, id: string, data: unknown) {
+		return this.#run("storage/put", { collection, id, data });
+	}
+
+	storageGetVersioned(collection: string, id: string) {
+		return this.#run("storage/getVersioned", { collection, id });
+	}
+
+	storageCompareAndSet(
+		collection: string,
+		id: string,
+		expectedRevision: string | null,
+		data: unknown,
+	) {
+		return this.#run("storage/compareAndSet", { collection, id, expectedRevision, data });
+	}
+
+	storageCompareAndDelete(collection: string, id: string, expectedRevision: string) {
+		return this.#run("storage/compareAndDelete", { collection, id, expectedRevision });
+	}
+
+	storageUpdateIf(collection: string, id: string, args: unknown) {
+		return this.#run("storage/updateIf", { collection, id, args });
+	}
+
+	storageDelete(collection: string, id: string) {
+		return this.#run("storage/delete", { collection, id });
+	}
+
+	storageQuery(collection: string, opts: Record<string, unknown> = {}) {
+		return this.#run("storage/query", { ...opts, collection });
+	}
+
+	storageCount(collection: string, where?: Record<string, unknown>) {
+		return this.#run("storage/count", { collection, where });
+	}
+
+	storageGetMany(collection: string, ids: string[]) {
+		return this.#run("storage/getMany", { collection, ids });
+	}
+
+	storagePutMany(collection: string, items: Array<{ id: string; data: unknown }>) {
+		return this.#run("storage/putMany", { collection, items });
+	}
+
+	storageDeleteMany(collection: string, ids: string[]) {
+		return this.#run("storage/deleteMany", { collection, ids });
+	}
+
+	// =========================================================================
+	// Content
+	// =========================================================================
+
+	contentGet(collection: string, id: string) {
+		return this.#run("content/get", { collection, id });
+	}
+
+	contentList(collection: string, opts: Record<string, unknown> = {}) {
+		return this.#run("content/list", { ...opts, collection });
+	}
+
+	contentTranslations(collection: string, id: string) {
+		return this.#run("content/translations", { collection, id });
+	}
+
+	contentPublicUrl(collection: string, id: string) {
+		return this.#run("content/publicUrl", { collection, id });
+	}
+
+	contentListRevisions(collection: string, id: string, options?: { limit?: number }) {
+		return this.#run("content/listRevisions", { collection, id, options });
+	}
+
+	contentGetRevision(collection: string, id: string, revisionId: string) {
+		return this.#run("content/getRevision", { collection, id, revisionId });
+	}
+
+	contentCreate(
+		collection: string,
+		data: Record<string, unknown>,
+		options?: Record<string, unknown>,
+		invocationId?: string,
+	) {
+		return this.#run("content/create", { collection, data, options, invocationId });
+	}
+
+	contentUpdate(collection: string, id: string, data: Record<string, unknown>) {
+		return this.#run("content/update", { collection, id, data });
+	}
+
+	contentDelete(collection: string, id: string, invocationId?: string) {
+		return this.#run("content/delete", { collection, id, invocationId });
+	}
+
+	contentGetVersioned(collection: string, id: string) {
+		return this.#run("content/getVersioned", { collection, id });
+	}
+
+	contentPublish(collection: string, id: string, revision: string, invocationId?: string) {
+		return this.#run("content/publish", { collection, id, revision, invocationId });
+	}
+
+	contentUnpublish(collection: string, id: string, revision: string, invocationId?: string) {
+		return this.#run("content/unpublish", { collection, id, revision, invocationId });
+	}
+
+	contentSchedule(
+		collection: string,
+		id: string,
+		scheduledAt: string,
+		revision: string,
+		invocationId?: string,
+	) {
+		return this.#run("content/schedule", { collection, id, scheduledAt, revision, invocationId });
+	}
+
+	contentUnschedule(collection: string, id: string, revision: string, invocationId?: string) {
+		return this.#run("content/unschedule", { collection, id, revision, invocationId });
+	}
+
+	contentGetTrashedVersioned(collection: string, id: string) {
+		return this.#run("content/getTrashedVersioned", { collection, id });
+	}
+
+	contentRestore(collection: string, id: string, revision: string, invocationId?: string) {
+		return this.#run("content/restore", { collection, id, revision, invocationId });
+	}
+
+	schemaListCollections() {
+		return this.#run("schema/listCollections", {});
+	}
+
+	schemaGetCollection(slug: string) {
+		return this.#run("schema/getCollection", { slug });
+	}
+
+	// =========================================================================
+	// Comments
+	// =========================================================================
+
+	commentGet(id: string) {
+		return this.#run("comments/get", { id });
+	}
+
+	commentList(opts: unknown = {}) {
+		return this.#run("comments/list", optionsObject(opts));
+	}
+
+	commentCount(opts: unknown = {}) {
+		return this.#run("comments/count", optionsObject(opts));
+	}
+
+	commentSetStatus(id: string, status: string, expectedStatus: string) {
+		return this.#run("comments/setStatus", { id, status, expectedStatus });
+	}
+
+	// =========================================================================
+	// Taxonomies and bylines
+	// =========================================================================
+
+	taxonomyList(opts: { locale?: string } = {}) {
+		return this.#run("taxonomy/list", { locale: opts.locale });
+	}
+
+	taxonomyTerms(taxonomy: string, opts: { locale?: string } = {}) {
+		return this.#run("taxonomy/terms", { taxonomy, locale: opts.locale });
+	}
+
+	taxonomyEntryTerms(
+		collection: string,
+		entryId: string,
+		opts: { taxonomy?: string; locale?: string } = {},
+	) {
+		return this.#run("taxonomy/entryTerms", {
+			collection,
+			entryId,
+			taxonomy: opts.taxonomy,
+			locale: opts.locale,
 		});
+	}
 
-		return {
-			status: response.status,
-			headers,
-			text: await response.text(),
-		};
+	taxonomyCreateTerm(taxonomy: string, input: unknown) {
+		return this.#run("taxonomy/createTerm", { taxonomy, input });
+	}
+
+	taxonomyAddEntryTerms(collection: string, entryId: string, taxonomy: string, termIds: string[]) {
+		return this.#run("taxonomy/addEntryTerms", { collection, entryId, taxonomy, termIds });
+	}
+
+	taxonomyRemoveEntryTerms(
+		collection: string,
+		entryId: string,
+		taxonomy: string,
+		termIds: string[],
+	) {
+		return this.#run("taxonomy/removeEntryTerms", { collection, entryId, taxonomy, termIds });
+	}
+
+	bylineGet(id: string) {
+		return this.#run("bylines/get", { id });
+	}
+
+	bylineList(opts: { locale?: string; limit?: number; cursor?: string } = {}) {
+		return this.#run("bylines/list", {
+			locale: opts.locale,
+			limit: opts.limit,
+			cursor: opts.cursor,
+		});
+	}
+
+	bylineEntriesBylines(collection: string, entryIds: string[]) {
+		return this.#run("bylines/entriesBylines", { collection, entryIds });
 	}
 
 	// =========================================================================
-	// User Operations - capability-gated (read:users)
+	// Redirects
 	// =========================================================================
 
-	async userGet(id: string): Promise<{
-		id: string;
-		email: string;
-		name: string | null;
-		role: number;
-		createdAt: string;
-	} | null> {
-		const { capabilities } = this.ctx.props;
-		if (!capabilities.includes("read:users")) {
-			throw new Error("Missing capability: read:users");
-		}
-		const result = await this.env.DB.prepare(
-			"SELECT id, email, name, role, created_at FROM users WHERE id = ?",
-		)
-			.bind(id)
-			.first<{
-				id: string;
-				email: string;
-				name: string | null;
-				role: number;
-				created_at: string;
-			}>();
-		if (!result) return null;
-		return {
-			id: result.id,
-			email: result.email,
-			name: result.name,
-			role: result.role,
-			createdAt: result.created_at,
-		};
+	redirectList(options: Record<string, unknown> = {}) {
+		return this.#run("redirect/list", options);
 	}
 
-	async userGetByEmail(email: string): Promise<{
-		id: string;
-		email: string;
-		name: string | null;
-		role: number;
-		createdAt: string;
-	} | null> {
-		const { capabilities } = this.ctx.props;
-		if (!capabilities.includes("read:users")) {
-			throw new Error("Missing capability: read:users");
-		}
-		const result = await this.env.DB.prepare(
-			"SELECT id, email, name, role, created_at FROM users WHERE email = ?",
-		)
-			.bind(email.toLowerCase())
-			.first<{
-				id: string;
-				email: string;
-				name: string | null;
-				role: number;
-				created_at: string;
-			}>();
-		if (!result) return null;
-		return {
-			id: result.id,
-			email: result.email,
-			name: result.name,
-			role: result.role,
-			createdAt: result.created_at,
-		};
+	redirectGet(id: string) {
+		return this.#run("redirect/get", { id });
 	}
 
-	async userList(opts?: { role?: number; limit?: number; cursor?: string }): Promise<{
-		items: Array<{
-			id: string;
-			email: string;
-			name: string | null;
-			role: number;
-			createdAt: string;
-		}>;
-		nextCursor?: string;
-	}> {
-		const { capabilities } = this.ctx.props;
-		if (!capabilities.includes("read:users")) {
-			throw new Error("Missing capability: read:users");
-		}
-		const limit = Math.max(1, Math.min(opts?.limit ?? 50, 100));
-		let sql = "SELECT id, email, name, role, created_at FROM users";
-		const params: unknown[] = [];
-		const conditions: string[] = [];
+	redirectCreate(input: unknown) {
+		return this.#run("redirect/create", { input });
+	}
 
-		if (opts?.role !== undefined) {
-			conditions.push("role = ?");
-			params.push(opts.role);
-		}
+	redirectUpdate(id: string, input: unknown) {
+		return this.#run("redirect/update", { id, input });
+	}
 
-		if (opts?.cursor) {
-			conditions.push("id < ?");
-			params.push(opts.cursor);
-		}
-
-		if (conditions.length > 0) {
-			sql += ` WHERE ${conditions.join(" AND ")}`;
-		}
-
-		sql += " ORDER BY id DESC LIMIT ?";
-		params.push(limit + 1);
-
-		const results = await this.env.DB.prepare(sql)
-			.bind(...params)
-			.all<{
-				id: string;
-				email: string;
-				name: string | null;
-				role: number;
-				created_at: string;
-			}>();
-
-		const rows = results.results ?? [];
-		const pageRows = rows.slice(0, limit);
-		const items = pageRows.map((row) => ({
-			id: row.id,
-			email: row.email,
-			name: row.name,
-			role: row.role,
-			createdAt: row.created_at,
-		}));
-		const hasMore = rows.length > limit;
-
-		return {
-			items,
-			nextCursor: hasMore && items.length > 0 ? items.at(-1)!.id : undefined,
-		};
+	redirectDelete(id: string, revision: string) {
+		return this.#run("redirect/delete", { id, revision });
 	}
 
 	// =========================================================================
-	// Email Operations - capability-gated
+	// Media
 	// =========================================================================
 
-	async emailSend(message: {
-		to: string;
-		subject: string;
-		text: string;
-		html?: string;
-	}): Promise<void> {
-		const { capabilities, pluginId } = this.ctx.props;
-		if (!capabilities.includes("email:send")) {
-			throw new Error("Missing capability: email:send");
-		}
-		if (!emailSendCallback) {
-			throw new Error("Email is not configured. No email provider is available.");
-		}
-		await emailSendCallback(message, pluginId);
+	mediaGet(id: string) {
+		return this.#run("media/get", { id });
+	}
+
+	mediaList(opts: { limit?: number; cursor?: string; mimeType?: string } = {}) {
+		return this.#run("media/list", {
+			limit: opts.limit,
+			cursor: opts.cursor,
+			mimeType: opts.mimeType,
+		});
+	}
+
+	mediaReadBytes(id: string, maxBytes?: number) {
+		return this.#run("media/readBytes", { id, maxBytes });
+	}
+
+	mediaUpdateMetadata(id: string, patch: unknown) {
+		return this.#run("media/updateMetadata", { id, patch });
+	}
+
+	mediaUpload(filename: string, contentType: string, bytes: ArrayBuffer) {
+		return this.#run("media/upload", { filename, contentType, bytes });
+	}
+
+	mediaDelete(id: string, invocationId?: string) {
+		return this.#run("media/delete", { id, invocationId });
 	}
 
 	// =========================================================================
-	// Logging
+	// Network, users, email, cron and logging
 	// =========================================================================
 
-	log(level: "debug" | "info" | "warn" | "error", msg: string, data?: unknown): void {
-		const { pluginId } = this.ctx.props;
-		console[level](`[plugin:${pluginId}]`, msg, data ?? "");
+	httpFetch(url: string, init?: unknown) {
+		return this.#run("http/fetch", { url, init });
+	}
+
+	userGet(id: string) {
+		return this.#run("users/get", { id });
+	}
+
+	userGetByEmail(email: string) {
+		return this.#run("users/getByEmail", { email });
+	}
+
+	userList(opts: { role?: number; limit?: number; cursor?: string } = {}) {
+		return this.#run("users/list", { role: opts.role, limit: opts.limit, cursor: opts.cursor });
+	}
+
+	emailSend(message: unknown) {
+		return this.#run("email/send", { message });
+	}
+
+	cronSchedule(name: string, opts: { schedule?: unknown; data?: unknown } = {}) {
+		return this.#run("cron/schedule", { name, schedule: opts.schedule, data: opts.data });
+	}
+
+	cronCancel(name: string) {
+		return this.#run("cron/cancel", { name });
+	}
+
+	cronList() {
+		return this.#run("cron/list", {});
+	}
+
+	log(level: string, msg: string, data?: unknown) {
+		return this.#run("log", { level, msg, data });
 	}
 }

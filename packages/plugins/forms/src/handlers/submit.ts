@@ -5,8 +5,10 @@
  * Handles spam protection, validation, file uploads, notifications, and webhooks.
  */
 
+import { z } from "astro/zod";
 import type { RouteContext, StorageCollection } from "emdash";
-import { PluginRouteError } from "emdash";
+import { after, PluginRouteError } from "emdash";
+import mime from "mime";
 import { ulid } from "ulidx";
 
 import { formatSubmissionText, formatWebhookPayload } from "../format.js";
@@ -14,7 +16,31 @@ import type { SubmitInput } from "../schemas.js";
 import { verifyTurnstile } from "../turnstile.js";
 import type { FormDefinition, Submission, SubmissionFile } from "../types.js";
 import { getFormFields } from "../types.js";
-import { validateSubmission } from "../validation.js";
+import { evaluateCondition, validateSubmission } from "../validation.js";
+
+/**
+ * Whether a file satisfies a field's `accept` list. The declared content type is
+ * what the file is stored and served as, so every entry is checked against it:
+ * an extension entry also requires the filename to carry that extension.
+ */
+function fileMatchesAccept(accept: string, filename: string, contentType: string): boolean {
+	const type = contentType.split(";")[0]!.trim().toLowerCase();
+	const dot = filename.lastIndexOf(".");
+	const ext = dot > 0 ? filename.slice(dot + 1).toLowerCase() : "";
+	return accept
+		.split(",")
+		.map((s) => s.trim().toLowerCase())
+		.some((entry) => {
+			if (entry.startsWith(".")) {
+				const entryExt = entry.slice(1);
+				return entryExt === ext && (mime.getAllExtensions(type)?.has(entryExt) ?? false);
+			}
+			if (entry.endsWith("/*")) {
+				return type.startsWith(entry.slice(0, -1));
+			}
+			return entry === type;
+		});
+}
 
 /** Typed access to plugin storage collections */
 function forms(ctx: RouteContext): StorageCollection<FormDefinition> {
@@ -23,6 +49,28 @@ function forms(ctx: RouteContext): StorageCollection<FormDefinition> {
 
 function submissions(ctx: RouteContext): StorageCollection<Submission> {
 	return ctx.storage.submissions as StorageCollection<Submission>;
+}
+
+/**
+ * Whether two URLs name the same target, ignoring a difference that is not one.
+ *
+ * A configured `https://example.test/hook` answered by `https://example.test/hook/` is the same endpoint, and
+ * warning about it would train editors to ignore the warning. Anything unparseable falls back to string equality.
+ */
+const withoutTrailingSlash = (u: URL) =>
+	u.pathname.endsWith("/") ? u.pathname.slice(0, -1) : u.pathname;
+
+function sameTarget(a: string, b: string): boolean {
+	try {
+		const [x, y] = [new URL(a), new URL(b)];
+		return (
+			x.origin === y.origin &&
+			withoutTrailingSlash(x) === withoutTrailingSlash(y) &&
+			x.search === y.search
+		);
+	} catch {
+		return a === b;
+	}
 }
 
 export async function submitHandler(ctx: RouteContext<SubmitInput>) {
@@ -64,6 +112,7 @@ export async function submitHandler(ctx: RouteContext<SubmitInput>) {
 
 		const secretKey = await ctx.kv.get<string>("settings:turnstileSecretKey");
 		if (!secretKey || !ctx.http) {
+			ctx.log.error("Turnstile is not configured");
 			throw PluginRouteError.internal("Turnstile is not configured");
 		}
 
@@ -75,9 +124,22 @@ export async function submitHandler(ctx: RouteContext<SubmitInput>) {
 		);
 
 		if (!result.success) {
-			ctx.log.warn("Turnstile verification failed", {
-				errorCodes: result.errorCodes,
-			});
+			if (
+				result.errorCodes.some(
+					(code) =>
+						code === "missing-input-secret" ||
+						code === "invalid-input-secret" ||
+						code === "bad-request",
+				)
+			) {
+				ctx.log.error("Turnstile verification request failed", {
+					errorCodes: result.errorCodes,
+				});
+			} else {
+				ctx.log.warn("Turnstile verification failed", {
+					errorCodes: result.errorCodes,
+				});
+			}
 			throw PluginRouteError.forbidden("Spam verification failed. Please try again.");
 		}
 	}
@@ -94,38 +156,37 @@ export async function submitHandler(ctx: RouteContext<SubmitInput>) {
 
 	// 3. Validate submission data
 	const allFields = getFormFields(form);
-	const result = validateSubmission(allFields, input.data);
+	const result = validateSubmission(allFields, input.data, new Set(Object.keys(input.files ?? {})));
 
 	if (!result.valid) {
-		throw PluginRouteError.badRequest("Validation failed", { errors: result.errors });
+		return { success: false, errors: result.errors };
 	}
 
 	// 4. Upload files
 	const files: SubmissionFile[] = [];
-	if (input.files && ctx.media && "upload" in ctx.media) {
+	const pending = allFields.flatMap((field) => {
+		if (field.type !== "file") return [];
+		if (field.condition && !evaluateCondition(field.condition, input.data)) return [];
+		const fileData = input.files?.[field.name];
+		return fileData ? [{ field, fileData }] : [];
+	});
+	if (pending.length > 0 && !(ctx.media && "upload" in ctx.media)) {
+		throw PluginRouteError.internal("File uploads are not configured");
+	}
+	if (pending.length > 0) {
 		const mediaWithWrite = ctx.media as {
 			upload(
 				filename: string,
 				contentType: string,
 				bytes: ArrayBuffer,
 			): Promise<{ mediaId: string; storageKey: string; url: string }>;
+			delete(id: string): Promise<boolean>;
 		};
 
-		for (const field of allFields.filter((f) => f.type === "file")) {
-			const fileData = input.files[field.name];
-			if (!fileData) continue;
-
+		for (const { field, fileData } of pending) {
 			// Validate file type
 			if (field.validation?.accept) {
-				const allowed = field.validation.accept.split(",").map((s) => s.trim().toLowerCase());
-				const ext = `.${fileData.filename.split(".").pop()?.toLowerCase()}`;
-				const typeMatch = allowed.some(
-					(a) =>
-						a === ext ||
-						a === fileData.contentType ||
-						fileData.contentType.startsWith(a.replace("/*", "/")),
-				);
-				if (!typeMatch) {
+				if (!fileMatchesAccept(field.validation.accept, fileData.filename, fileData.contentType)) {
 					throw PluginRouteError.badRequest(`File type not allowed for ${field.label}`);
 				}
 			}
@@ -139,20 +200,27 @@ export async function submitHandler(ctx: RouteContext<SubmitInput>) {
 					`File too large for ${field.label}. Maximum: ${Math.round(field.validation.maxFileSize / 1024)} KB`,
 				);
 			}
+		}
 
-			const uploaded = await mediaWithWrite.upload(
-				fileData.filename,
-				fileData.contentType,
-				fileData.bytes,
-			);
+		try {
+			for (const { field, fileData } of pending) {
+				const uploaded = await mediaWithWrite.upload(
+					fileData.filename,
+					fileData.contentType,
+					fileData.bytes.buffer,
+				);
 
-			files.push({
-				fieldName: field.name,
-				filename: fileData.filename,
-				contentType: fileData.contentType,
-				size: fileData.bytes.byteLength,
-				mediaId: uploaded.mediaId,
-			});
+				files.push({
+					fieldName: field.name,
+					filename: fileData.filename,
+					contentType: fileData.contentType,
+					size: fileData.bytes.byteLength,
+					mediaId: uploaded.mediaId,
+				});
+			}
+		} catch (error) {
+			await Promise.allSettled(files.map((file) => mediaWithWrite.delete(file.mediaId)));
+			throw error;
 		}
 	}
 
@@ -175,14 +243,32 @@ export async function submitHandler(ctx: RouteContext<SubmitInput>) {
 
 	await submissions(ctx).put(submissionId, submission);
 
-	// 6. Update form counters (use count() to avoid race conditions
-	// from concurrent submissions doing read-modify-write)
+	// Recount rather than increment, so a count left wrong by an earlier write is corrected. Write
+	// only the counters: `form` was read before the uploads above, and putting it back whole would
+	// undo an edit, pause or delete saved in the meantime.
 	const submissionCount = await submissions(ctx).count({ formId });
-	await forms(ctx).put(formId, {
-		...form,
-		submissionCount,
-		lastSubmissionAt: new Date().toISOString(),
+	await forms(ctx).updateIf(formId, {
+		where: {},
+		set: { submissionCount, lastSubmissionAt: new Date().toISOString() },
 	});
+
+	// The submitter's address (already validated): the recipient of the autoresponder. A required
+	// email field wins over an optional one before it, such as a business's public address, and an
+	// email field left empty is skipped rather than ending the search.
+	const filledEmail = (f: (typeof allFields)[number]) => {
+		const value = result.data[f.name];
+		return f.type === "email" && typeof value === "string" && value ? value : undefined;
+	};
+	const submitterEmail =
+		allFields
+			.filter((f) => f.required)
+			.map(filledEmail)
+			.find(Boolean) ?? allFields.map(filledEmail).find(Boolean);
+	// The reply address of the notifications, only when it's a plain address. The field's own check
+	// lets through values like `"IT-Support"<someone@example.com>` or `jane@example.com,`, which
+	// would show the team a made-up name or get the notification rejected.
+	const replyTo =
+		submitterEmail && z.email().safeParse(submitterEmail).success ? submitterEmail : undefined;
 
 	// 7. Immediate email notifications (not digest)
 	if (settings.notifyEmails.length > 0 && !settings.digestEnabled && ctx.email) {
@@ -193,6 +279,8 @@ export async function submitHandler(ctx: RouteContext<SubmitInput>) {
 					to: email,
 					subject: `New submission: ${form.name}`,
 					text,
+					// Replying to the notification reaches the submitter, not the site's sender address.
+					...(replyTo ? { replyTo } : {}),
 				})
 				.catch((err: unknown) => {
 					ctx.log.error("Failed to send notification email", {
@@ -204,37 +292,52 @@ export async function submitHandler(ctx: RouteContext<SubmitInput>) {
 	}
 
 	// 8. Autoresponder
-	if (settings.autoresponder && ctx.email) {
-		const emailField = allFields.find((f) => f.type === "email");
-		const submitterEmail = emailField ? result.data[emailField.name] : null;
-		if (typeof submitterEmail === "string" && submitterEmail) {
-			await ctx.email
-				.send({
-					to: submitterEmail,
-					subject: settings.autoresponder.subject,
-					text: settings.autoresponder.body,
-				})
-				.catch((err: unknown) => {
-					ctx.log.error("Failed to send autoresponder", { error: String(err) });
-				});
-		}
-	}
-
-	// 9. Webhook (fire and forget)
-	if (settings.webhookUrl && ctx.http) {
-		const payload = formatWebhookPayload(form, submissionId, result.data, files);
-		ctx.http
-			.fetch(settings.webhookUrl, {
-				method: "POST",
-				headers: { "Content-Type": "application/json" },
-				body: JSON.stringify(payload),
+	if (settings.autoresponder && ctx.email && submitterEmail) {
+		await ctx.email
+			.send({
+				to: submitterEmail,
+				subject: settings.autoresponder.subject,
+				text: settings.autoresponder.body,
 			})
 			.catch((err: unknown) => {
-				ctx.log.error("Webhook failed", {
-					error: String(err),
-					url: settings.webhookUrl,
-				});
+				ctx.log.error("Failed to send autoresponder", { error: String(err) });
 			});
+	}
+
+	// 9. Webhook, deferred past the response rather than dropped.
+	//
+	// `after()` hands the promise to the host's lifetime extender (`waitUntil` under workerd), so the
+	// call is still guaranteed to run once the visitor has their confirmation. A bare floating promise
+	// is not: the isolate may be torn down as soon as the response is sent.
+	//
+	// The response is inspected too, because `fetch` only rejects on a transport error. A 4xx or 5xx
+	// resolves, and so does the login page a webhook behind an auth wall redirects to, which is why a
+	// misconfigured webhook could fail on every submission and log nothing.
+	//
+	// Redirects are detected by comparing the final URL, NOT by `response.redirected`: plugin HTTP access
+	// follows redirects itself with `redirect: "manual"` so it can strip credentials on a cross-origin hop,
+	// so the response it hands back always reports `redirected: false` however many hops it took.
+	if (settings.webhookUrl && ctx.http) {
+		const payload = formatWebhookPayload(form, submissionId, result.data, files);
+		const { http, log } = ctx;
+		const url = settings.webhookUrl;
+		after(async () => {
+			try {
+				const response = await http.fetch(url, {
+					method: "POST",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify(payload),
+				});
+				if (!response.ok) {
+					log.error("Webhook failed", { url, status: response.status });
+				} else if (response.url && !sameTarget(response.url, url)) {
+					// A 2xx from somewhere else. Usually an auth wall, and the webhook never ran.
+					log.warn("Webhook was redirected", { url, finalUrl: response.url });
+				}
+			} catch (error: unknown) {
+				log.error("Webhook failed", { url, error: String(error) });
+			}
+		});
 	}
 
 	// 10. Return success

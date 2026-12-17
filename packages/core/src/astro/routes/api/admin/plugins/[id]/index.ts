@@ -8,7 +8,7 @@ import type { APIRoute } from "astro";
 
 import { requirePerm } from "#api/authorize.js";
 import { apiError, unwrapResult } from "#api/error.js";
-import { handlePluginGet } from "#api/index.js";
+import { handlePluginGet } from "#api/handlers/plugins.js";
 
 export const prerender = false;
 
@@ -30,9 +30,17 @@ export const GET: APIRoute = async ({ params, locals }) => {
 	const result = await handlePluginGet(
 		emdash.db,
 		emdash.configuredPlugins,
+		emdash.sandboxedPluginEntries,
 		id,
 		emdash.config.marketplace,
+		(pluginId) => emdash.getRuntimePluginSettingsSchema(pluginId),
 	);
+	if (result.success) {
+		const tools = await emdash.getPluginMcpTools(id);
+		result.data.item.mcpTools = tools.map(
+			({ inputSchema: _, outputSchema: __, pluginId: ___, ...tool }) => tool,
+		);
+	}
 
 	return unwrapResult(result);
 };

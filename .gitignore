@@ -1,8 +1,13 @@
 # build output
 dist/
 
+# package archives
+*.tgz
+
 # generated types
 .astro/
+# Astro writes this when a dev server or browser test runs from the repo root; sites keep their own.
+/emdash-env.d.ts
 
 /themes
 
@@ -17,8 +22,10 @@ pnpm-debug.log*
 
 # environment variables
 .env
-.env.production
+.env.*
+!.env.example
 .dev.vars
+.dev.vars.*
 
 # database files
 *.db
@@ -34,6 +41,7 @@ uploads/
 !packages/core/tests/e2e/fixture/.emdash/
 !packages/core/tests/integration/fixture/.emdash/
 !e2e/fixture/.emdash/
+!e2e/fixture-cloudflare/.emdash/
 !templates/*/.emdash/seed.json
 
 # macOS-specific files
@@ -42,11 +50,19 @@ uploads/
 # jetbrains setting folder
 .idea/
 .wrangler
+.cloudflare
 
 # Playwright E2E testing
 playwright-report/
 test-results/
+e2e-timings/
 playwright/.cache/
+
+# Visual regression baselines are platform-specific. CI (Linux) is the source
+# of truth and commits `-linux.png` via the visual-apply workflow; locally
+# generated macOS/Windows baselines must never be committed (they won't match).
+e2e/tests/*-snapshots/*-darwin.png
+e2e/tests/*-snapshots/*-win32.png
 
 # Debug screenshots
 debug-*.png
@@ -56,6 +72,9 @@ assets/templates/*/[0-9]*
 
 # Vitest browser-mode failure screenshots
 __screenshots__/
+.vitest-attachments/
+
+vitest-timings/
 
 # AI review artifacts
 *-review.md
@@ -66,4 +85,18 @@ __screenshots__/
 
 # Downloaded test data (fetched on demand in CI)
 examples/wp-theme-unit-test/
-.opencode
+.opencode/
+
+# .claude is local-only EXCEPT for the symlinks pointing at AGENTS.md and skills/
+.claude/*
+!.claude/CLAUDE.md
+!.claude/skills
+
+.perf-query-counts
+query-counts-out/
+
+# Generated query-dump artefacts; tooling lives in scripts/query-dumps/ but
+# the per-run JSON and classification reports regenerate from the harness.
+scripts/query-dumps/sqlite/
+scripts/query-dumps/d1/
+scripts/query-dumps/classification.*.md

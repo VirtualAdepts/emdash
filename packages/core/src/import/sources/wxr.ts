@@ -35,6 +35,7 @@ import {
 	getFilenameFromUrl,
 	guessMimeType,
 	checkSchemaCompatibility,
+	relativizeContentLinks,
 } from "../utils.js";
 
 export const wxrSource: ImportSource = {
@@ -86,13 +87,14 @@ export const wxrSource: ImportSource = {
 				continue;
 			}
 
-			// Skip drafts if not requested
-			if (!options.includeDrafts && post.status !== "publish") {
+			// Skip drafts if not requested. A password-protected post has the
+			// status "publish" but is not public, so it is skipped with them.
+			if (!options.includeDrafts && (post.status !== "publish" || post.postPassword)) {
 				continue;
 			}
 
 			// Convert to normalized item
-			yield wxrPostToNormalizedItem(post, attachmentMap);
+			yield wxrPostToNormalizedItem(post, attachmentMap, wxr.site.link || "");
 
 			count++;
 			if (options.limit && count >= options.limit) {
@@ -195,6 +197,8 @@ function analyzeWxrData(
 			url: att.url,
 			filename,
 			mimeType,
+			alt: att.meta.get("_wp_attachment_image_alt") || undefined,
+			caption: att.caption,
 		};
 	});
 
@@ -281,23 +285,36 @@ function analyzeWxrData(
 function wxrPostToNormalizedItem(
 	post: WxrPost,
 	attachmentMap: Map<string, string>,
+	siteUrl: string,
 ): NormalizedItem {
 	const content = post.content ? gutenbergToPortableText(post.content) : [];
+	if (siteUrl) relativizeContentLinks(content, siteUrl);
 
 	// Resolve featured image: _thumbnail_id is the attachment ID, look up the URL
 	const thumbnailId = post.meta.get("_thumbnail_id");
 	const featuredImage = thumbnailId ? attachmentMap.get(String(thumbnailId)) : undefined;
 
-	// Convert custom taxonomies Map to Record
+	// Convert custom taxonomies Map to Record.
+	// Strip Polylang's `language` taxonomy -- the parser already promoted it
+	// to `post.locale`, and exposing it as a content taxonomy here would
+	// (a) try to insert a `language` taxonomy on EmDash that doesn't exist
+	// and (b) duplicate the locale signal in two places.
 	let customTaxonomies: Record<string, string[]> | undefined;
 	if (post.customTaxonomies && post.customTaxonomies.size > 0) {
-		customTaxonomies = Object.fromEntries(post.customTaxonomies);
+		const filtered = Object.fromEntries(
+			[...post.customTaxonomies].filter(([taxonomy]) => taxonomy !== "language"),
+		);
+		if (Object.keys(filtered).length > 0) {
+			customTaxonomies = filtered;
+		}
 	}
 
 	return {
 		sourceId: post.id || 0,
 		postType: post.postType || "post",
-		status: mapWpStatus(post.status),
+		// WordPress keeps a password-protected post at "publish" or "future" and
+		// marks it only with a post password.
+		status: post.postPassword ? "private" : mapWpStatus(post.status),
 		slug: post.postName || slugify(post.title || `post-${post.id || Date.now()}`),
 		title: post.title || "Untitled",
 		content,
@@ -314,6 +331,11 @@ function wxrPostToNormalizedItem(
 		menuOrder: post.menuOrder,
 		// Custom taxonomy assignments
 		customTaxonomies,
+		// Multilingual plugin metadata (WPML / Polylang) promoted by the parser.
+		// When absent, the caller (e.g. execute route) falls back to the
+		// upload-wide locale.
+		locale: post.locale,
+		translationGroup: post.translationGroup,
 	};
 }
 

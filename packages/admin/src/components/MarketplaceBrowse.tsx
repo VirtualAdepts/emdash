@@ -5,12 +5,12 @@
  * Navigates to plugin detail on card click.
  */
 
-import { Badge, Button } from "@cloudflare/kumo";
-import { plural } from "@lingui/core/macro";
+import { Badge, Button, Input, Select } from "@cloudflare/kumo";
+import type { MessageDescriptor } from "@lingui/core";
+import { msg, plural } from "@lingui/core/macro";
 import { useLingui } from "@lingui/react/macro";
 import {
 	MagnifyingGlass,
-	PuzzlePiece,
 	DownloadSimple,
 	ShieldCheck,
 	ShieldWarning,
@@ -28,6 +28,7 @@ import {
 	type MarketplaceSearchOpts,
 } from "../lib/api/marketplace.js";
 import { safeIconUrl } from "../lib/url.js";
+import { ADMIN_NAV_ICONS } from "./admin-navigation-icons.js";
 
 type SortOption = "installs" | "updated" | "created" | "name";
 
@@ -37,11 +38,11 @@ function isSortOption(value: string): value is SortOption {
 	return SORT_OPTIONS.has(value);
 }
 
-const SORT_LABELS: Record<SortOption, string> = {
-	installs: "Most Popular",
-	updated: "Recently Updated",
-	created: "Newest",
-	name: "Name",
+const SORT_LABELS: Record<SortOption, MessageDescriptor> = {
+	installs: msg`Most Popular`,
+	updated: msg`Recently Updated`,
+	created: msg`Newest`,
+	name: msg`Name`,
 };
 
 export interface MarketplaceBrowseProps {
@@ -83,50 +84,46 @@ export function MarketplaceBrowse({ installedPluginIds = new Set() }: Marketplac
 		<div className="space-y-6">
 			{/* Header */}
 			<div>
-				<h1 className="text-3xl font-bold">{t`Marketplace`}</h1>
-				<p className="mt-1 text-kumo-subtle">{t`Browse and install plugins to extend your site.`}</p>
+				<h1 className="text-2xl font-semibold leading-tight">{t`Marketplace`}</h1>
+				<p className="mt-1 text-sm leading-5 text-pretty text-kumo-subtle">
+					{t`Browse and install plugins to extend your site.`}
+				</p>
 			</div>
 
 			{/* Search + Sort */}
 			<div className="flex flex-col gap-3 sm:flex-row sm:items-center">
 				<div className="relative flex-1">
 					<MagnifyingGlass className="absolute start-3 top-1/2 h-4 w-4 -translate-y-1/2 text-kumo-subtle" />
-					<input
+					<Input
 						type="search"
 						placeholder={t`Search plugins...`}
 						value={searchQuery}
 						onChange={(e) => setSearchQuery(e.target.value)}
-						className="w-full rounded-md border bg-kumo-base px-3 py-2 ps-9 text-sm placeholder:text-kumo-subtle focus:outline-none focus:ring-2 focus:ring-kumo-ring"
+						className="ps-9"
+						aria-label={t`Search plugins`}
 					/>
 				</div>
-				<select
+				<Select
 					value={capability}
-					onChange={(e) => setCapability(e.target.value)}
-					className="rounded-md border bg-kumo-base px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-kumo-ring"
-					aria-label={t`Filter by capability`}
-				>
-					<option value="">{t`All capabilities`}</option>
-					{Object.entries(CAPABILITY_LABELS).map(([value, label]) => (
-						<option key={value} value={value}>
-							{label}
-						</option>
-					))}
-				</select>
-				<select
-					value={sort}
-					onChange={(e) => {
-						const v = e.target.value;
-						if (isSortOption(v)) setSort(v);
+					onValueChange={(v) => setCapability(v ?? "")}
+					items={{
+						"": t`All capabilities`,
+						...Object.fromEntries(
+							Object.entries(CAPABILITY_LABELS).map(([value, label]) => [value, t(label)]),
+						),
 					}}
-					className="rounded-md border bg-kumo-base px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-kumo-ring"
+					aria-label={t`Filter by capability`}
+				/>
+				<Select
+					value={sort}
+					onValueChange={(v) => {
+						if (v && isSortOption(v)) setSort(v);
+					}}
+					items={Object.fromEntries(
+						Object.entries(SORT_LABELS).map(([value, label]) => [value, t(label)]),
+					)}
 					aria-label={t`Sort plugins`}
-				>
-					{Object.entries(SORT_LABELS).map(([value, label]) => (
-						<option key={value} value={value}>
-							{label}
-						</option>
-					))}
-				</select>
+				/>
 			</div>
 
 			{/* Error state */}
@@ -137,8 +134,12 @@ export function MarketplaceBrowse({ installedPluginIds = new Set() }: Marketplac
 					<p className="mt-1 text-sm text-kumo-subtle">
 						{error instanceof Error ? error.message : t`An error occurred`}
 					</p>
-					<Button variant="ghost" className="mt-4" onClick={() => void refetch()}>
-						<ArrowsClockwise className="me-2 h-4 w-4" />
+					<Button
+						variant="ghost"
+						className="mt-4"
+						onClick={() => void refetch()}
+						icon={<ArrowsClockwise />}
+					>
 						{t`Retry`}
 					</Button>
 				</div>
@@ -170,7 +171,7 @@ export function MarketplaceBrowse({ installedPluginIds = new Set() }: Marketplac
 				<>
 					{plugins.length === 0 ? (
 						<div className="rounded-lg border bg-kumo-base p-8 text-center">
-							<PuzzlePiece className="mx-auto h-12 w-12 text-kumo-subtle" />
+							<ADMIN_NAV_ICONS.plugins className="mx-auto h-12 w-12 text-kumo-subtle" />
 							<h3 className="mt-4 text-lg font-medium">{t`No plugins found`}</h3>
 							<p className="mt-2 text-sm text-kumo-subtle">
 								{debouncedQuery
@@ -248,7 +249,7 @@ function PluginCard({ plugin, isInstalled }: PluginCardProps) {
 				{/* Name + meta */}
 				<div className="min-w-0 flex-1">
 					<div className="flex items-center gap-2">
-						<h3 className="truncate font-semibold group-hover:text-kumo-brand">{plugin.name}</h3>
+						<h3 className="truncate font-semibold group-hover:text-kumo-link">{plugin.name}</h3>
 						{isInstalled && (
 							<span
 								role="link"
@@ -265,7 +266,7 @@ function PluginCard({ plugin, isInstalled }: PluginCardProps) {
 					</div>
 					<div className="flex items-center gap-2 text-xs text-kumo-subtle">
 						<span>{plugin.author.name}</span>
-						{plugin.author.verified && <ShieldCheck className="h-3 w-3 text-kumo-brand" />}
+						{plugin.author.verified && <ShieldCheck className="h-3 w-3 text-kumo-link" />}
 						{plugin.latestVersion?.version && <span>v{plugin.latestVersion.version}</span>}
 					</div>
 				</div>
@@ -305,7 +306,7 @@ function PluginCard({ plugin, isInstalled }: PluginCardProps) {
 function PluginAvatar({ name }: { name: string }) {
 	const initial = name.charAt(0).toUpperCase();
 	return (
-		<div className="flex h-10 w-10 items-center justify-center rounded-lg bg-kumo-brand/10 text-kumo-brand font-bold text-lg">
+		<div className="flex h-10 w-10 items-center justify-center rounded-lg bg-kumo-brand/10 text-kumo-link font-bold text-lg">
 			{initial}
 		</div>
 	);
@@ -316,7 +317,7 @@ export function AuditBadge({ verdict }: { verdict: "pass" | "warn" | "fail" }) {
 	if (verdict === "pass") {
 		return (
 			<span
-				className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-xs bg-green-500/10 text-green-600"
+				className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-xs bg-kumo-success/10 text-kumo-success"
 				title={t`Security audit passed`}
 			>
 				<ShieldCheck className="h-3 w-3" />
@@ -327,7 +328,7 @@ export function AuditBadge({ verdict }: { verdict: "pass" | "warn" | "fail" }) {
 	if (verdict === "warn") {
 		return (
 			<span
-				className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-xs bg-warning/10 text-warning"
+				className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-xs bg-kumo-warning/10 text-kumo-warning"
 				title={t`Security audit flagged concerns`}
 			>
 				<Warning className="h-3 w-3" />

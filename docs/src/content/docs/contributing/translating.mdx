@@ -13,9 +13,9 @@ See the [translation dashboard](https://i18n.emdashcms.com) for current progress
 
 ## Who can translate
 
-Translations must come from **native or fluent speakers**. We don't accept machine-generated translations. If you use AI tools to assist, you must review every string by hand and test the result in context (see [Testing your translations](#testing-your-translations) below).
+Every translation must be supervised by a **native or fluent speaker**. AI-generated translations are accepted, but only when a fluent speaker reviews every string and previews it in the running admin panel before submitting. Unsupervised machine output is not accepted. See [AI-assisted translations](#ai-assisted-translations) and [Testing your translations](#testing-your-translations) below.
 
-We'd rather have no translation for a string than a bad one. A wrong translation is worse than showing the English fallback — it actively misleads users.
+Leaving a string untranslated is better than translating it wrongly. A wrong translation misleads users; the English fallback only inconveniences them.
 
 ## File structure
 
@@ -65,6 +65,8 @@ Each `.po` file contains `msgid`/`msgstr` pairs. The `msgid` is the English sour
 5. **Test your translations** (see below).
 
 6. **Open a PR** targeting `main`. Title format: `i18n(de): add/update German translations`.
+
+   Keep the PR to the PO file, a changeset, and the locale files described in [Adding a new language](#adding-a-new-language). Automation comments on a translation PR that changes anything else.
 
 </Steps>
 
@@ -143,13 +145,19 @@ If your language doesn't have a PO file yet:
    ```ts
    export const LOCALES: LocaleDefinition[] = [
      { code: "en", label: "English", enabled: true },
-     { code: "de", label: "Deutsch", enabled: true },
      // ...
-     { code: "ja", label: "日本語", enabled: false },  // add yours
+     {
+       code: "vi",
+       label: "Tiếng Việt",
+       enabled: false,
+       dateLocale: () => import("react-day-picker/locale/vi").then((m) => m.vi),
+     },
    ];
    ```
 
-   This is the single source of truth — `lingui.config.ts`, `lunaria.config.ts` and the admin runtime all derive their locale lists from this file. Set `enabled: false` unless your translations have 100% coverage — we'll enable it once the translation reaches sufficient coverage.
+   `dateLocale` loads the calendar and date-format localization for your language. Pick the closest file in [`react-day-picker/locale`](https://github.com/gpbl/react-day-picker/tree/main/packages/react-day-picker/src/locale), such as `pt` for `pt-PT`, and use the export named in that file. Omit it only if your language uses the US English calendar.
+
+   This is the single source of truth — `lingui.config.ts`, `lunaria.config.ts` and the admin runtime all derive their locale lists from this file. Set `enabled: false` while translation is in progress. A maintainer enables the locale once it has sufficient coverage for use in the admin UI.
 
 2. **Run extraction** to generate the empty PO file:
 
@@ -179,12 +187,12 @@ The admin UI uses a direct, professional tone. Match that in your language — a
 
 ### AI-assisted translations
 
-You may use AI tools to draft translations, but:
+You may generate translations with AI tools, including a full first pass, but a fluent speaker must supervise the result:
 
-- You **must** review every string yourself. AI tools make subtle errors that only a fluent speaker would catch — wrong register, unnatural phrasing, incorrect technical terms.
-- You **must** test the result in the running admin UI. AI tools have no awareness of layout constraints or UI context.
+- A fluent speaker **must** review every string. AI tools make subtle errors only a fluent speaker catches — wrong register, unnatural phrasing, incorrect technical terms.
+- A fluent speaker **must** preview the translations in the running admin UI. AI tools have no awareness of layout constraints or UI context.
 - Disclose AI usage in your PR description.
-- PRs with obvious unreviewed machine translations will be closed.
+- PRs with unsupervised machine translations will be closed.
 
 ## Partial translations
 

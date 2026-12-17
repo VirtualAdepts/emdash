@@ -3,13 +3,16 @@
  * GET  /_emdash/api/setup/dev-bypass
  *
  * Development-only endpoint to bypass the setup wizard.
- * Runs migrations, creates a dev admin user, and marks setup complete.
+ * Creates a dev admin user and marks setup complete after runtime initialization.
+ * Newly applied sample content has its Media Usage index prepared before redirecting.
  *
- * ONLY available when import.meta.env.DEV is true.
+ * ONLY available under `astro dev`.
  *
  * Usage:
  * - GET with redirect: /_emdash/api/setup/dev-bypass?redirect=/_emdash/admin
  * - POST for API: Returns JSON with setup info
+ * - ?content=0 (or ?content=false): apply schema/structure only, skipping
+ *   sample content entries, bylines, and taxonomy terms
  *
  * For agent/browser testing, navigate to:
  *   /_emdash/api/setup/dev-bypass?redirect=/_emdash/admin
@@ -20,16 +23,19 @@ import type { APIRoute } from "astro";
 export const prerender = false;
 
 import { ulid } from "ulidx";
+// @ts-ignore - virtual module
+import { devServer } from "virtual:emdash/build";
 
 import { apiError, apiSuccess, handleError } from "#api/error.js";
 import { escapeHtml } from "#api/escape.js";
-import { handleApiTokenCreate } from "#api/handlers/api-tokens.js";
-import { getPublicOrigin } from "#api/public-url.js";
+import { deleteApiTokensByName, handleApiTokenCreate } from "#api/handlers/api-tokens.js";
 import { isSafeRedirect } from "#api/redirect.js";
-import { runMigrations } from "#db/migrations/runner.js";
+import { getSiteOrigin } from "#api/site-origin.js";
 import { OptionsRepository } from "#db/repositories/options.js";
+import { repairContentMediaUsageCollection } from "#media/usage/content-repair.js";
 import { applySeed } from "#seed/apply.js";
-import { loadSeed } from "#seed/load.js";
+import { SeedValidationError } from "#seed/errors.js";
+import { loadSeed, loadSeedMediaBasePath, loadSeedMediaFiles } from "#seed/load.js";
 import { validateSeed } from "#seed/validate.js";
 
 // RBAC role levels (matching @emdash-cms/auth)
@@ -40,8 +46,8 @@ const DEV_USER_NAME = "Dev Admin";
 const DEV_SITE_TITLE = "EmDash Dev Site";
 
 async function handleDevBypass(context: Parameters<APIRoute>[0]): Promise<Response> {
-	// CRITICAL: Only allow in development mode
-	if (!import.meta.env.DEV) {
+	// CRITICAL: Only allow under `astro dev` (see auth/dev-bypass.ts)
+	if (!import.meta.env.DEV || !devServer) {
 		return apiError("FORBIDDEN", "Dev bypass is only available in development mode", 403);
 	}
 
@@ -53,22 +59,36 @@ async function handleDevBypass(context: Parameters<APIRoute>[0]): Promise<Respon
 	}
 
 	try {
-		// Run migrations
-		const migrations = await runMigrations(emdash.db);
-		console.log("[setup-dev-bypass] Migrations applied:", migrations.applied);
-
-		// Apply seed (user seed or built-in default)
+		// Apply seed (user seed or built-in default). `?content=0` (or `false`)
+		// applies schema/structure only — no sample content, bylines, or terms.
+		const contentParam = url.searchParams.get("content");
+		const includeContent = contentParam !== "0" && contentParam !== "false";
 		const seed = await loadSeed();
-		const validation = validateSeed(seed);
-		if (validation.valid) {
-			const seedResult = await applySeed(emdash.db, seed, {
-				includeContent: true,
-				onConflict: "skip",
-				storage: emdash.storage ?? undefined,
-			});
-			console.log(
-				`[setup-dev-bypass] Seed applied: ${seedResult.collections.created} collections, ${seedResult.fields.created} fields`,
-			);
+		const mediaBasePath = await loadSeedMediaBasePath();
+		const mediaFiles = await loadSeedMediaFiles();
+		const validation = validateSeed(seed, { validateContent: false });
+		if (!validation.valid) {
+			return apiError("INVALID_SEED", `Invalid seed file: ${validation.errors.join(", ")}`, 400);
+		}
+		const seedResult = await applySeed(emdash.db, seed, {
+			includeContent,
+			onConflict: "skip",
+			mediaBasePath,
+			mediaFiles,
+			storage: emdash.storage ?? undefined,
+		});
+		console.log(
+			`[setup-dev-bypass] Seed applied: ${seedResult.collections.created} collections, ${seedResult.fields.created} fields`,
+		);
+		if (includeContent && seedResult.content.created + seedResult.content.updated > 0) {
+			for (const collectionSlug of Object.keys(seed.content ?? {})) {
+				const repair = await repairContentMediaUsageCollection(emdash.db, {
+					collectionSlug,
+				});
+				if (repair.status !== "complete") {
+					throw new Error(`Seeded Media Usage indexing failed for ${collectionSlug}`);
+				}
+			}
 		}
 
 		const options = new OptionsRepository(emdash.db);
@@ -121,7 +141,7 @@ async function handleDevBypass(context: Parameters<APIRoute>[0]): Promise<Respon
 		}
 
 		// Store canonical site URL (used by magic-link/recovery emails)
-		await options.set("emdash:site_url", getPublicOrigin(url, emdash?.config));
+		await options.set("emdash:site_url", getSiteOrigin(url, emdash?.config));
 
 		// Mark setup complete
 		await options.set("emdash:setup_complete", true);
@@ -134,6 +154,10 @@ async function handleDevBypass(context: Parameters<APIRoute>[0]): Promise<Respon
 		// Optionally create a PAT token (?token=1) for headless/CLI testing.
 		let token: string | undefined;
 		if (url.searchParams.has("token")) {
+			// Idempotent by name: a prior reset can leave a stale dev-bypass-token,
+			// and the raw token is only available at creation, so drop any existing
+			// one and mint a fresh, usable PAT rather than accumulating duplicates.
+			await deleteApiTokensByName(emdash.db, user.id, "dev-bypass-token");
 			const result = await handleApiTokenCreate(emdash.db, user.id, {
 				name: "dev-bypass-token",
 				scopes: [
@@ -180,7 +204,7 @@ async function handleDevBypass(context: Parameters<APIRoute>[0]): Promise<Respon
 		return apiSuccess({
 			success: true,
 			message: "Dev setup complete",
-			migrations: migrations.applied,
+			migrations: [],
 			userCreated,
 			user: {
 				id: user.id,
@@ -191,6 +215,7 @@ async function handleDevBypass(context: Parameters<APIRoute>[0]): Promise<Respon
 			...(token ? { token } : {}),
 		});
 	} catch (error) {
+		if (error instanceof SeedValidationError) return apiError("INVALID_SEED", error.message, 400);
 		return handleError(error, "Dev bypass failed", "DEV_BYPASS_ERROR");
 	}
 }

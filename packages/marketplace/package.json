@@ -2,7 +2,7 @@
   "name": "@emdash-cms/marketplace",
   "version": "0.0.1",
   "private": true,
-  "description": "Plugin marketplace Worker for EmDash CMS",
+  "description": "Read-only plugin marketplace Worker for EmDash CMS (deprecated)",
   "type": "module",
   "main": "src/index.ts",
   "scripts": {
@@ -12,15 +12,10 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "hono": "^4.12.7",
-    "jose": "^6.1.3",
-    "modern-tar": "^0.7.5",
-    "zod": "^3.25.67"
+    "hono": "catalog:"
   },
   "devDependencies": {
-    "@types/better-sqlite3": "^7.6.13",
     "@types/node": "catalog:",
-    "better-sqlite3": "catalog:",
     "typescript": "catalog:",
     "vitest": "catalog:",
     "wrangler": "catalog:"

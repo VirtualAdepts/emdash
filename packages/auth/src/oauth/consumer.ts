@@ -6,10 +6,20 @@ import { sha256 } from "@oslojs/crypto/sha2";
 import { encodeBase64urlNoPadding } from "@oslojs/encoding";
 import { z } from "zod";
 
-import type { AuthAdapter, User, RoleLevel } from "../types.js";
+import { markEmailVerified } from "../email-verified.js";
+import { completeInvite, InviteError, validateInvite } from "../invite.js";
+import { hashToken } from "../tokens.js";
+import type { AuthAdapter, NewUser, User, RoleLevel } from "../types.js";
 import { github, fetchGitHubEmail } from "./providers/github.js";
 import { google } from "./providers/google.js";
-import type { OAuthProvider, OAuthConfig, OAuthProfile, OAuthState } from "./types.js";
+import { createMicrosoftProvider } from "./providers/microsoft.js";
+import type {
+	MicrosoftOAuthConfig,
+	OAuthProvider,
+	OAuthConfig,
+	OAuthProfile,
+	OAuthState,
+} from "./types.js";
 
 export { github, google };
 
@@ -18,11 +28,12 @@ export interface OAuthConsumerConfig {
 	providers: {
 		github?: OAuthConfig;
 		google?: OAuthConfig;
+		microsoft?: MicrosoftOAuthConfig;
 	};
 	/**
 	 * Check if self-signup is allowed for this email domain
 	 */
-	canSelfSignup?: (email: string) => Promise<{ allowed: boolean; role: RoleLevel } | null>;
+	canSelfSignup?: CanSelfSignup;
 }
 
 /**
@@ -30,17 +41,23 @@ export interface OAuthConsumerConfig {
  */
 export async function createAuthorizationUrl(
 	config: OAuthConsumerConfig,
-	providerName: "github" | "google",
+	providerName: "github" | "google" | "microsoft",
 	stateStore: StateStore,
+	options?: {
+		/** When set, this flow accepts an invite and the callback completes it. */
+		inviteToken?: string;
+	},
 ): Promise<{ url: string; state: string }> {
 	const providerConfig = config.providers[providerName];
 	if (!providerConfig) {
 		throw new Error(`OAuth provider ${providerName} not configured`);
 	}
 
-	const provider = getProvider(providerName);
+	const provider = getProvider(providerName, config);
 	const state = generateState();
+	const nonce = provider.verifyIdToken ? generateState() : undefined;
 	const redirectUri = new URL(
+		// oxlint-disable-next-line emdash/no-raw-url-path -- this package cannot import the path encoder
 		`/_emdash/api/auth/oauth/${providerName}/callback`,
 		config.baseUrl,
 	).toString();
@@ -54,6 +71,8 @@ export async function createAuthorizationUrl(
 		provider: providerName,
 		redirectUri,
 		codeVerifier,
+		...(nonce ? { nonce } : {}),
+		...(options?.inviteToken ? { inviteToken: options.inviteToken } : {}),
 	});
 
 	// Build authorization URL
@@ -68,6 +87,10 @@ export async function createAuthorizationUrl(
 	url.searchParams.set("code_challenge", codeChallenge);
 	url.searchParams.set("code_challenge_method", "S256");
 
+	if (nonce) {
+		url.searchParams.set("nonce", nonce);
+	}
+
 	return { url: url.toString(), state };
 }
 
@@ -77,7 +100,7 @@ export async function createAuthorizationUrl(
 export async function handleOAuthCallback(
 	config: OAuthConsumerConfig,
 	adapter: AuthAdapter,
-	providerName: "github" | "google",
+	providerName: "github" | "google" | "microsoft",
 	code: string,
 	state: string,
 	stateStore: StateStore,
@@ -96,7 +119,7 @@ export async function handleOAuthCallback(
 	// Delete state (single-use)
 	await stateStore.delete(state);
 
-	const provider = getProvider(providerName);
+	const provider = getProvider(providerName, config);
 
 	// Exchange code for tokens
 	const tokens = await exchangeCode(
@@ -107,11 +130,105 @@ export async function handleOAuthCallback(
 		storedState.codeVerifier,
 	);
 
-	// Fetch user profile
-	const profile = await fetchProfile(provider, tokens.accessToken, providerName);
+	const profile = provider.verifyIdToken
+		? await profileFromIdToken(provider, tokens.idToken, storedState.nonce)
+		: await fetchProfile(provider, tokens.accessToken, providerName);
+
+	// When the flow carried an invite token, complete the invite instead of
+	// applying the self-signup policy.
+	if (storedState.inviteToken) {
+		return acceptInviteViaOAuth(adapter, providerName, profile, storedState.inviteToken);
+	}
 
 	// Find or create user
-	return findOrCreateUser(config, adapter, providerName, profile);
+	return findOrCreateOAuthUser(adapter, providerName, profile, config.canSelfSignup, {
+		requireVerifiedEmail: provider.requireVerifiedEmailForSignup,
+	});
+}
+
+/**
+ * Complete an invite using an OAuth identity.
+ *
+ * The invite is only accepted when the provider has verified the email AND it
+ * matches the invited address (case-insensitive), so a login for a different
+ * account cannot consume someone else's invite. On success the user is created
+ * with the invited role and the OAuth account is linked.
+ */
+export async function acceptInviteViaOAuth(
+	adapter: AuthAdapter,
+	providerName: string,
+	profile: OAuthProfile,
+	inviteToken: string,
+): Promise<User> {
+	let invite: { email: string; role: RoleLevel };
+	try {
+		invite = await validateInvite(adapter, inviteToken);
+	} catch (error) {
+		if (error instanceof InviteError) {
+			throw new OAuthError("invite_invalid", error.message);
+		}
+		throw error;
+	}
+
+	if (!profile.emailVerified) {
+		throw new OAuthError(
+			"invite_email_unverified",
+			"Cannot accept invite: email not verified by provider",
+		);
+	}
+
+	if (profile.email.toLowerCase() !== invite.email.toLowerCase()) {
+		throw new OAuthError(
+			"invite_email_mismatch",
+			"This invite was sent to a different email address than your account.",
+		);
+	}
+
+	// Already linked (e.g. a retried callback): consume the invite and return.
+	const existingAccount = await adapter.getOAuthAccount(providerName, profile.id);
+	if (existingAccount) {
+		const user = await adapter.getUserById(existingAccount.userId);
+		if (!user) {
+			throw new OAuthError("user_not_found", "Linked user not found");
+		}
+		// The linked user must actually own the invited email; otherwise a
+		// provider identity whose EmDash email was changed after linking could
+		// consume an invite issued to someone else.
+		if (user.email.toLowerCase() !== invite.email.toLowerCase()) {
+			throw new OAuthError(
+				"invite_email_mismatch",
+				"This invite was sent to a different email address than your account.",
+			);
+		}
+		await adapter.deleteToken(hashToken(inviteToken));
+		return markEmailVerifiedByProvider(adapter, user, profile);
+	}
+
+	// The invited email already belongs to a user (invite already accepted, or a
+	// pre-existing account): link the OAuth account and consume the invite rather
+	// than failing, so the single-use token cannot be replayed.
+	const existingUser = await adapter.getUserByEmail(profile.email);
+	if (existingUser) {
+		await adapter.createOAuthAccount({
+			provider: providerName,
+			providerAccountId: profile.id,
+			userId: existingUser.id,
+		});
+		await adapter.deleteToken(hashToken(inviteToken));
+		return markEmailVerifiedByProvider(adapter, existingUser, profile);
+	}
+
+	// Consume the invite: create the user with the invited role, then link.
+	const user = await completeInvite(adapter, inviteToken, {
+		name: profile.name ?? undefined,
+		avatarUrl: profile.avatarUrl ?? undefined,
+	});
+	await adapter.createOAuthAccount({
+		provider: providerName,
+		providerAccountId: profile.id,
+		userId: user.id,
+	});
+	return user;
 }
 
 /**
@@ -200,13 +317,62 @@ async function fetchProfile(
 }
 
 /**
- * Find existing user or create new one (with auto-linking)
+ * Read the user profile from a verified ID token
  */
-async function findOrCreateUser(
-	config: OAuthConsumerConfig,
+async function profileFromIdToken(
+	provider: OAuthProvider,
+	idToken: string | undefined,
+	nonce: string | undefined,
+): Promise<OAuthProfile> {
+	if (!provider.verifyIdToken || !idToken || !nonce) {
+		throw new OAuthError("id_token_invalid", "Missing ID token or nonce");
+	}
+	try {
+		return provider.parseProfile(await provider.verifyIdToken(idToken, nonce));
+	} catch (error) {
+		throw new OAuthError(
+			"id_token_invalid",
+			error instanceof Error ? error.message : "Invalid ID token",
+		);
+	}
+}
+
+/**
+ * Signup policy callback.
+ * Return `{ allowed: true, role }` to permit signup, or `null` to deny.
+ */
+export type CanSelfSignup = (email: string) => Promise<{
+	allowed: boolean;
+	role: RoleLevel;
+	/**
+	 * Creates the user in place of `adapter.createUser`, before `account` is
+	 * linked to it. It may also return an existing user for `account` to be
+	 * linked to. Return `null` to refuse the signup when the decision no
+	 * longer holds at insert time, such as a role reserved for the first user
+	 * after another request has created one.
+	 */
+	createUser?: (
+		user: NewUser,
+		account: { provider: string; providerAccountId: string },
+	) => Promise<User | null>;
+} | null>;
+
+/**
+ * Find existing user or create new one (with auto-linking).
+ *
+ * Shared across all OAuth providers (GitHub, Google, AT Protocol, etc.).
+ * The provider-specific token exchange happens before this function is called;
+ * this function only deals with the EmDash user record.
+ */
+export async function findOrCreateOAuthUser(
 	adapter: AuthAdapter,
 	providerName: string,
 	profile: OAuthProfile,
+	canSelfSignup?: CanSelfSignup,
+	options?: {
+		/** Refuse self-signup when the provider has not verified the email */
+		requireVerifiedEmail?: boolean;
+	},
 ): Promise<User> {
 	// Check if OAuth account already linked
 	const existingAccount = await adapter.getOAuthAccount(providerName, profile.id);
@@ -215,7 +381,7 @@ async function findOrCreateUser(
 		if (!user) {
 			throw new OAuthError("user_not_found", "Linked user not found");
 		}
-		return user;
+		return markEmailVerifiedByProvider(adapter, user, profile);
 	}
 
 	// Check if user with this email exists (auto-link)
@@ -234,21 +400,36 @@ async function findOrCreateUser(
 			providerAccountId: profile.id,
 			userId: existingUser.id,
 		});
-		return existingUser;
+		return markEmailVerifiedByProvider(adapter, existingUser, profile);
 	}
 
 	// Check if self-signup is allowed
-	if (config.canSelfSignup) {
-		const signup = await config.canSelfSignup(profile.email);
+	if (canSelfSignup) {
+		const signup = await canSelfSignup(profile.email);
 		if (signup?.allowed) {
+			if (options?.requireVerifiedEmail && !profile.emailVerified) {
+				throw new OAuthError(
+					"signup_not_allowed",
+					"Cannot sign up: email not verified by provider",
+				);
+			}
 			// Create new user
-			const user = await adapter.createUser({
+			const newUser: NewUser = {
 				email: profile.email,
 				name: profile.name,
 				avatarUrl: profile.avatarUrl,
 				role: signup.role,
 				emailVerified: profile.emailVerified,
-			});
+			};
+			const user = signup.createUser
+				? await signup.createUser(newUser, {
+						provider: providerName,
+						providerAccountId: profile.id,
+					})
+				: await adapter.createUser(newUser);
+			if (!user) {
+				throw new OAuthError("signup_not_allowed", "Self-signup is no longer allowed");
+			}
 
 			// Link OAuth account
 			await adapter.createOAuthAccount({
@@ -264,12 +445,31 @@ async function findOrCreateUser(
 	throw new OAuthError("signup_not_allowed", "Self-signup not allowed for this email domain");
 }
 
-function getProvider(name: "github" | "google"): OAuthProvider {
+function markEmailVerifiedByProvider(
+	adapter: AuthAdapter,
+	user: User,
+	profile: OAuthProfile,
+): Promise<User> {
+	if (!profile.emailVerified) return Promise.resolve(user);
+	return markEmailVerified(adapter, user, profile.email);
+}
+
+function getProvider(
+	name: "github" | "google" | "microsoft",
+	config: OAuthConsumerConfig,
+): OAuthProvider {
 	switch (name) {
 		case "github":
 			return github;
 		case "google":
 			return google;
+		case "microsoft": {
+			const microsoftConfig = config.providers.microsoft;
+			if (!microsoftConfig) {
+				throw new Error("OAuth provider microsoft not configured");
+			}
+			return createMicrosoftProvider(microsoftConfig);
+		}
 	}
 }
 
@@ -319,7 +519,11 @@ export class OAuthError extends Error {
 			| "token_exchange_failed"
 			| "profile_fetch_failed"
 			| "user_not_found"
-			| "signup_not_allowed",
+			| "signup_not_allowed"
+			| "invite_invalid"
+			| "invite_email_mismatch"
+			| "invite_email_unverified"
+			| "id_token_invalid",
 		message: string,
 	) {
 		super(message);

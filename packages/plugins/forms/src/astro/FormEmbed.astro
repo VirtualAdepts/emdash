@@ -6,71 +6,27 @@
  * Without JavaScript, all pages are visible as one long form.
  * The client-side script enhances with multi-page navigation, AJAX, etc.
  */
+import { getPublicPluginApiRouteHandler } from "emdash/plugin-utils";
+
+import { loadPublicFormDefinition } from "../public-definition.js";
+import type { FormField, FormPage } from "../types.js";
 
 interface Props {
 	node: { formId: string };
 }
 
-interface FormField {
-	id: string;
-	type: string;
-	label: string;
-	name: string;
-	placeholder?: string;
-	helpText?: string;
-	required: boolean;
-	validation?: {
-		minLength?: number;
-		maxLength?: number;
-		min?: number;
-		max?: number;
-		pattern?: string;
-		patternMessage?: string;
-		accept?: string;
-		maxFileSize?: number;
-	};
-	options?: Array<{ label: string; value: string }>;
-	defaultValue?: string;
-	width: "full" | "half";
-	condition?: { field: string; op: string; value?: string };
-}
-
-interface FormPage {
-	title?: string;
-	fields: FormField[];
-}
-
-interface FormDefinition {
-	name: string;
-	slug: string;
-	pages: FormPage[];
-	settings: {
-		spamProtection: string;
-		submitLabel: string;
-		nextLabel?: string;
-		prevLabel?: string;
-	};
-	status: string;
-	_turnstileSiteKey?: string | null;
-}
-
 const { node } = Astro.props;
 const formId = node.formId;
 
-// Fetch form definition server-side
-const response = await fetch(
-	new URL("/_emdash/api/plugins/emdash-forms/definition", Astro.url),
-	{
-		method: "POST",
-		headers: { "Content-Type": "application/json" },
-		body: JSON.stringify({ id: formId }),
-	}
-);
+const handlePublicPluginApiRoute = getPublicPluginApiRouteHandler(Astro.locals);
 
-if (!response.ok) return;
-
-const form = (await response.json()) as FormDefinition;
-if (!form || form.status !== "active") return;
+const form = await loadPublicFormDefinition({
+	formId,
+	baseUrl: Astro.url,
+	handlePublicPluginApiRoute,
+	locals: Astro.locals,
+});
+if (!form) return;
 
 const submitUrl = `/_emdash/api/plugins/emdash-forms/submit`;
 const isMultiPage = form.pages.length > 1;
@@ -79,9 +35,20 @@ const hasFiles = form.pages.some((p: FormPage) =>
 	p.fields.some((f: FormField) => f.type === "file")
 );
 
-/** Generate an element ID for a field */
+/** Suffix that distinguishes this rendering from any other on the same page. The same form is often embedded more
+ * than once - a sidebar, a footer and a pop-up - and without it every copy repeats the same element ids, so a
+ * label, an aria-describedby or a password manager resolves to the first copy rather than the one being used. */
+const instance = Math.random().toString(36).slice(2, 8);
+
+/** A required select with no default needs an empty first option, or the browser preselects the first real option
+ * and `required` can never fail. An empty-valued first option is the HTML spec's placeholder label option. */
+function needsEmptyOption(field: FormField): boolean {
+	return field.required && !(field.options || []).some((o) => o.value === field.defaultValue);
+}
+
+/** Generate an element ID for a field, unique to this rendering of the form */
 function fieldId(name: string): string {
-	return `${formId}-${name}`;
+	return `${formId}-${name}-${instance}`;
 }
 ---
 
@@ -91,6 +58,7 @@ function fieldId(name: string): string {
 	action={submitUrl}
 	enctype={hasFiles ? "multipart/form-data" : undefined}
 	data-form-id={formId}
+	data-submit-label={form.settings.submitLabel || "Submit"}
 	data-ec-form
 	data-pages={isMultiPage ? form.pages.length : undefined}
 >
@@ -116,11 +84,11 @@ function fieldId(name: string): string {
 							field.condition ? JSON.stringify(field.condition) : undefined
 						}
 					>
-						{field.type !== "hidden" && field.type !== "checkbox" && (
+						{!["hidden", "checkbox", "radio", "checkbox-group"].includes(field.type) && (
 							<label class="ec-form-label" for={fieldId(field.name)}>
 								{field.label}
 								{field.required && (
-									<span class="ec-form-required" aria-label="required">
+									<span class="ec-form-required" aria-hidden="true">
 										*
 									</span>
 								)}
@@ -169,9 +137,7 @@ function fieldId(name: string): string {
 								required={field.required}
 								minlength={field.validation?.minLength}
 								maxlength={field.validation?.maxLength}
-							>
-								{field.defaultValue || ""}
-							</textarea>
+							>{field.defaultValue || ""}</textarea>
 						)}
 						{field.type === "select" && (
 							<select
@@ -180,6 +146,11 @@ function fieldId(name: string): string {
 								name={field.name}
 								required={field.required}
 							>
+								{needsEmptyOption(field) && (
+									<option value="" selected>
+										{field.placeholder || ""}
+									</option>
+								)}
 								{(field.options || []).map((o) => (
 									<option
 										value={o.value}
@@ -192,6 +163,14 @@ function fieldId(name: string): string {
 						)}
 						{field.type === "radio" && (
 							<fieldset class="ec-form-radio-group" role="radiogroup">
+								<legend class="ec-form-label">
+									{field.label}
+									{field.required && (
+										<span class="ec-form-required" aria-hidden="true">
+											*
+										</span>
+									)}
+								</legend>
 								{(field.options || []).map((o) => (
 									<label class="ec-form-radio-label">
 										<input
@@ -210,7 +189,6 @@ function fieldId(name: string): string {
 							<label class="ec-form-checkbox-label">
 								<input
 									type="checkbox"
-									class="ec-form-input"
 									id={fieldId(field.name)}
 									name={field.name}
 									value={field.defaultValue || "1"}
@@ -221,6 +199,14 @@ function fieldId(name: string): string {
 						)}
 						{field.type === "checkbox-group" && (
 							<fieldset class="ec-form-checkbox-group">
+								<legend class="ec-form-label">
+									{field.label}
+									{field.required && (
+										<span class="ec-form-required" aria-hidden="true">
+											*
+										</span>
+									)}
+								</legend>
 								{(field.options || []).map((o) => (
 									<label class="ec-form-checkbox-label">
 										<input type="checkbox" name={field.name} value={o.value} />{" "}
@@ -250,10 +236,10 @@ function fieldId(name: string): string {
 				style="position:absolute;left:-9999px;"
 				aria-hidden="true"
 			>
-				<label for={`${formId}-_hp`}>Leave blank</label>
+				<label for={fieldId("_hp")}>Leave blank</label>
 				<input
 					type="text"
-					id={`${formId}-_hp`}
+					id={fieldId("_hp")}
 					name="_hp"
 					tabindex="-1"
 					autocomplete="off"

@@ -4,6 +4,9 @@
  * Admin-only route for managing users, roles, and invites.
  */
 
+import { useKumoToastManager } from "@cloudflare/kumo";
+import { useLingui } from "@lingui/react/macro";
+import { Trans } from "@lingui/react/macro";
 import { useQuery, useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import * as React from "react";
 
@@ -23,8 +26,10 @@ import {
 	disableUser,
 	enableUser,
 	inviteUser,
+	fetchManifest,
 	type UpdateUserInput,
 } from "../lib/api";
+import { useSingleFlight } from "../lib/dialog-form.js";
 
 /**
  * Debounce hook for search input
@@ -41,8 +46,10 @@ function useDebounce<T>(value: T, delay: number): T {
 }
 
 export function UsersPage() {
+	const { t } = useLingui();
 	const { getRoleLabel } = useRolesConfig();
 	const queryClient = useQueryClient();
+	const toastManager = useKumoToastManager();
 
 	// State
 	const [searchQuery, setSearchQuery] = React.useState("");
@@ -53,13 +60,14 @@ export function UsersPage() {
 	const [showDisableConfirm, setShowDisableConfirm] = React.useState(false);
 	const [showDemoteConfirm, setShowDemoteConfirm] = React.useState(false);
 	const [pendingSaveData, setPendingSaveData] = React.useState<UpdateUserInput | null>(null);
-	const [inviteError, setInviteError] = React.useState<string | null>(null);
 	const [inviteUrl, setInviteUrl] = React.useState<string | null>(null);
 
 	// Debounced search
 	const debouncedSearch = useDebounce(searchQuery, 300);
 
 	// Queries
+	const { data: manifest } = useQuery({ queryKey: ["manifest"], queryFn: fetchManifest });
+
 	const usersQuery = useInfiniteQuery({
 		queryKey: ["users", debouncedSearch, roleFilter],
 		queryFn: ({ pageParam }) =>
@@ -113,20 +121,21 @@ export function UsersPage() {
 
 	const inviteMutation = useMutation({
 		mutationFn: ({ email, role }: { email: string; role: number }) => inviteUser(email, role),
-		onSuccess: (result) => {
-			setInviteError(null);
+		onSuccess: (result, { email }) => {
 			if (result.inviteUrl) {
 				// No email provider — show copy-link view in the modal
 				setInviteUrl(result.inviteUrl);
 			} else {
 				// Email sent — close modal
 				setIsInviteOpen(false);
+				toastManager.add({
+					title: t`Invitation sent to ${email}`,
+					variant: "success",
+					timeout: 3000,
+				});
 			}
 			// Refresh user list (invite token was created either way)
 			void queryClient.invalidateQueries({ queryKey: ["users"] });
-		},
-		onError: (error: Error) => {
-			setInviteError(error.message);
 		},
 	});
 
@@ -185,10 +194,9 @@ export function UsersPage() {
 		}
 	};
 
-	const handleInvite = (email: string, role: number) => {
-		setInviteError(null);
-		inviteMutation.mutate({ email, role });
-	};
+	const handleInvite = useSingleFlight((email: string, role: number) =>
+		inviteMutation.mutateAsync({ email, role }),
+	);
 
 	// Loading state
 	if (usersQuery.isLoading && !usersQuery.data) {
@@ -199,12 +207,12 @@ export function UsersPage() {
 	if (usersQuery.error) {
 		return (
 			<div className="rounded-lg border border-kumo-danger/50 bg-kumo-danger/10 p-6 text-center">
-				<p className="text-kumo-danger">Failed to load users: {usersQuery.error.message}</p>
+				<p className="text-kumo-danger">{t`Failed to load users: ${usersQuery.error.message}`}</p>
 				<button
 					onClick={() => usersQuery.refetch()}
-					className="mt-4 text-sm text-kumo-brand underline"
+					className="mt-4 text-sm text-kumo-link underline"
 				>
-					Try again
+					{t`Try again`}
 				</button>
 			</div>
 		);
@@ -224,7 +232,11 @@ export function UsersPage() {
 				onSearchChange={setSearchQuery}
 				onRoleFilterChange={setRoleFilter}
 				onSelectUser={handleSelectUser}
-				onInviteUser={() => setIsInviteOpen(true)}
+				onInviteUser={() => {
+					inviteMutation.reset();
+					setInviteUrl(null);
+					setIsInviteOpen(true);
+				}}
 				onLoadMore={() => void usersQuery.fetchNextPage()}
 			/>
 
@@ -237,6 +249,7 @@ export function UsersPage() {
 				recoverySent={recoveryMutation.isSuccess}
 				recoveryError={recoveryMutation.error?.message ?? null}
 				currentUserId={undefined} // Would come from session
+				providerManagedName={manifest?.providerManagedName}
 				onClose={handleCloseDetail}
 				onSave={handleSave}
 				onDisable={handleDisable}
@@ -247,12 +260,12 @@ export function UsersPage() {
 			<InviteUserModal
 				open={isInviteOpen}
 				isSending={inviteMutation.isPending}
-				error={inviteError}
+				error={inviteMutation.error}
 				inviteUrl={inviteUrl}
 				onOpenChange={(open) => {
 					setIsInviteOpen(open);
 					if (!open) {
-						setInviteError(null);
+						inviteMutation.reset();
 						setInviteUrl(null);
 					}
 				}}
@@ -266,15 +279,15 @@ export function UsersPage() {
 					setShowDisableConfirm(false);
 					disableMutation.reset();
 				}}
-				title="Disable User?"
+				title={t`Disable User?`}
 				description={
-					<>
+					<Trans>
 						Disabling <strong>{selectedUser?.name || selectedUser?.email}</strong> will prevent them
 						from logging in until re-enabled. Their content will be preserved.
-					</>
+					</Trans>
 				}
-				confirmLabel="Disable User"
-				pendingLabel="Disabling..."
+				confirmLabel={t`Disable User`}
+				pendingLabel={t`Disabling...`}
 				isPending={disableMutation.isPending}
 				error={disableMutation.error}
 				onConfirm={handleConfirmDisable}
@@ -288,17 +301,18 @@ export function UsersPage() {
 					setPendingSaveData(null);
 					updateUserMutation.reset();
 				}}
-				title="Demote User?"
+				undoable
+				title={t`Demote User?`}
 				description={
-					<>
+					<Trans>
 						Change <strong>{selectedUser?.name || selectedUser?.email}</strong> from{" "}
 						<strong>{getRoleLabel(selectedUser?.role ?? 0)}</strong> to{" "}
 						<strong>{getRoleLabel(pendingSaveData?.role ?? 0)}</strong>? They will lose access to
 						higher-level features.
-					</>
+					</Trans>
 				}
-				confirmLabel="Demote User"
-				pendingLabel="Demoting..."
+				confirmLabel={t`Demote User`}
+				pendingLabel={t`Demoting...`}
 				isPending={updateUserMutation.isPending}
 				error={updateUserMutation.error}
 				onConfirm={handleConfirmDemote}

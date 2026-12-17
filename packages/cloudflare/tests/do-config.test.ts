@@ -1,6 +1,26 @@
 import { describe, it, expect } from "vitest";
 
-import { previewDatabase, playgroundDatabase } from "../src/index.js";
+import { d1, durableObjects, previewDatabase, playgroundDatabase } from "../src/index.js";
+
+describe("d1()", () => {
+	it("opts into request-scoped and coalescing dialects", () => {
+		const result = d1({ binding: "DB" });
+		expect(result.supportsRequestScope).toBe(true);
+		expect(result.supportsCoalescing).toBe(true);
+		expect(result.migrations).toEqual({
+			entrypoint: "@emdash-cms/cloudflare/internal/db/d1-migrations",
+			manifestConfig: { binding: "DB" },
+		});
+	});
+});
+
+describe("durableObjects()", () => {
+	it("opts into request-scoped and coalescing dialects", () => {
+		const result = durableObjects({ binding: "DB_DO" });
+		expect(result.supportsRequestScope).toBe(true);
+		expect(result.supportsCoalescing).toBe(true);
+	});
+});
 
 describe("previewDatabase()", () => {
 	it("returns a sqlite DatabaseDescriptor with the DO entrypoint", () => {
@@ -10,11 +30,6 @@ describe("previewDatabase()", () => {
 			config: { binding: "PREVIEW_DB" },
 			type: "sqlite",
 		});
-	});
-
-	it("passes binding through to config", () => {
-		const result = previewDatabase({ binding: "MY_PREVIEW" });
-		expect(result.config).toEqual({ binding: "MY_PREVIEW" });
 	});
 });
 
@@ -26,10 +41,5 @@ describe("playgroundDatabase()", () => {
 			config: { binding: "PLAYGROUND_DB" },
 			type: "sqlite",
 		});
-	});
-
-	it("passes binding through to config", () => {
-		const result = playgroundDatabase({ binding: "MY_PLAYGROUND" });
-		expect(result.config).toEqual({ binding: "MY_PLAYGROUND" });
 	});
 });

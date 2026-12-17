@@ -10,34 +10,27 @@ import type { Kysely, RawBuilder } from "kysely";
 import { sql } from "kysely";
 
 import { jsonExtractExpr, isPostgres } from "../database/dialect-helpers.js";
+import { generateIndexName } from "../database/plugin-storage-index-name.js";
 import type { Database } from "../database/types.js";
 import {
-	validateIdentifier,
 	validateJsonFieldName,
 	validatePluginIdentifier,
+	validateStorageCollectionName,
 } from "../database/validate.js";
 
-/**
- * Generate a deterministic index name.
- * Unique indexes use a `uidx_` prefix to avoid collisions with regular indexes on the same fields.
- */
-export function generateIndexName(
-	pluginId: string,
-	collection: string,
-	fields: string[],
-	options?: { unique?: boolean },
-): string {
-	const prefix = options?.unique ? "uidx" : "idx";
-	const fieldPart = fields.join("_");
-	// SQLite index names have no length limit, but keep it reasonable
-	return `${prefix}_plugin_${pluginId}_${collection}_${fieldPart}`.substring(0, 128);
-}
+export { generateIndexName };
+
+type StorageIndexSyncOptions = {
+	/** Track destructive statements until their outcome is known. */
+	trackDrop?: (drop: () => Promise<unknown>) => Promise<unknown>;
+};
 
 /**
  * Generate a Kysely sql expression for creating an expression index.
  *
- * Validates all identifiers before interpolation to prevent SQL injection.
- * Plugin ID and collection values are parameterized in the WHERE clause.
+ * Validates all inputs before interpolation. The collection uses the
+ * permissive manifest-key rules rather than SQL-identifier rules — it is
+ * stored as opaque text in index names and partial-index predicates.
  */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- accepts any Kysely instance
 export function generateCreateIndexSql(
@@ -47,9 +40,8 @@ export function generateCreateIndexSql(
 	fields: string[],
 	options?: { unique?: boolean },
 ): RawBuilder<unknown> {
-	// Validate all identifiers
 	validatePluginIdentifier(pluginId, "plugin ID");
-	validateIdentifier(collection, "collection name");
+	validateStorageCollectionName(collection, "collection name");
 	for (const field of fields) {
 		validateJsonFieldName(field, "index field name");
 	}
@@ -68,14 +60,15 @@ export function generateCreateIndexSql(
 		})
 		.join(", ");
 
-	// Partial index filtered to this plugin/collection
-	// SQLite prohibits bound parameters in partial index WHERE clauses,
-	// so we use sql.lit() for literal string values. Both pluginId and
-	// collection are validated above, so this is safe.
+	// Partial unique indexes enforce only the declaring scope. Keep regular
+	// indexes non-partial so bound-parameter lookups work without ANALYZE on D1.
 	const createKeyword = options?.unique ? "CREATE UNIQUE INDEX" : "CREATE INDEX";
+	const predicate = options?.unique
+		? sql`WHERE plugin_id = ${sql.lit(pluginId)} AND collection = ${sql.lit(collection)}`
+		: sql``;
 	return sql`${sql.raw(createKeyword)} IF NOT EXISTS ${sql.ref(indexName)}
-		ON _plugin_storage(${sql.raw(expressions)})
-		WHERE plugin_id = ${sql.lit(pluginId)} AND collection = ${sql.lit(collection)}
+		ON _plugin_storage(plugin_id, collection, ${sql.raw(expressions)})
+		${predicate}
 	`;
 }
 
@@ -95,6 +88,24 @@ export function normalizeIndexes(indexes: Array<string | string[]>): string[][] 
 	return indexes.map((index) => (Array.isArray(index) ? index : [index]));
 }
 
+export function getStorageIndexDefinitions(
+	indexes: Array<string | string[]>,
+	options?: { uniqueIndexes?: Array<string | string[]> },
+): Array<{ fields: string[]; unique: boolean }> {
+	const normalized = normalizeIndexes(indexes);
+	const uniqueNormalized = normalizeIndexes(options?.uniqueIndexes ?? []);
+	const lookupFields = [
+		...new Map(
+			[...normalized, ...uniqueNormalized].map((fields) => [fields.join(","), fields]),
+		).values(),
+	];
+
+	return [
+		...lookupFields.map((fields) => ({ fields, unique: false })),
+		...uniqueNormalized.map((fields) => ({ fields, unique: true })),
+	];
+}
+
 /**
  * Create all declared indexes for a plugin collection
  */
@@ -108,16 +119,7 @@ export async function createStorageIndexes(
 	created: string[];
 	errors: Array<{ index: string; error: string }>;
 }> {
-	const normalized = normalizeIndexes(indexes);
-	const uniqueNormalized = options?.uniqueIndexes ? normalizeIndexes(options.uniqueIndexes) : [];
-	const uniqueSet = new Set(uniqueNormalized.map((f) => f.join(",")));
-
-	// Deduplicate: if fields appear in both indexes and uniqueIndexes, only create the unique version
-	const deduped = normalized.filter((f) => !uniqueSet.has(f.join(",")));
-	const allEntries: Array<{ fields: string[]; unique: boolean }> = [
-		...deduped.map((fields) => ({ fields, unique: false })),
-		...uniqueNormalized.map((fields) => ({ fields, unique: true })),
-	];
+	const allEntries = getStorageIndexDefinitions(indexes, options);
 
 	const created: string[] = [];
 	const errors: Array<{ index: string; error: string }> = [];
@@ -133,19 +135,23 @@ export async function createStorageIndexes(
 			});
 			await createSql.execute(db);
 
-			// Track in _plugin_indexes table
+			// Track in _plugin_indexes table. Only rewrite the row when the stored
+			// fields differ from the declared ones so repeated identical syncs do
+			// not perform needless writes (see issue #4228).
+			const fieldsJson = JSON.stringify(fields);
 			await db
 				.insertInto("_plugin_indexes")
 				.values({
 					plugin_id: pluginId,
 					collection,
 					index_name: indexName,
-					fields: JSON.stringify(fields),
+					fields: fieldsJson,
 				})
 				.onConflict((oc) =>
 					oc
 						.columns(["plugin_id", "collection", "index_name"])
-						.doUpdateSet({ fields: JSON.stringify(fields) }),
+						.doUpdateSet({ fields: fieldsJson })
+						.whereRef("_plugin_indexes.fields", "!=", "excluded.fields"),
 				)
 				.execute();
 
@@ -169,26 +175,17 @@ export async function removeOrphanedIndexes(
 	pluginId: string,
 	collection: string,
 	currentIndexes: Array<string | string[]>,
-	options?: { uniqueIndexes?: Array<string | string[]> },
+	options?: { uniqueIndexes?: Array<string | string[]> } & StorageIndexSyncOptions,
 ): Promise<{
 	removed: string[];
 	errors: Array<{ index: string; error: string }>;
 }> {
-	const normalized = normalizeIndexes(currentIndexes);
-	const uniqueNormalized = options?.uniqueIndexes ? normalizeIndexes(options.uniqueIndexes) : [];
-	const uniqueSet = new Set(uniqueNormalized.map((f) => f.join(",")));
-
 	// Build the set of expected index names (regular + unique with correct prefix)
-	const currentIndexNames = new Set<string>();
-	for (const fields of normalized) {
-		// If this field set is in both, only the unique version exists (deduplication in create)
-		if (!uniqueSet.has(fields.join(","))) {
-			currentIndexNames.add(generateIndexName(pluginId, collection, fields));
-		}
-	}
-	for (const fields of uniqueNormalized) {
-		currentIndexNames.add(generateIndexName(pluginId, collection, fields, { unique: true }));
-	}
+	const currentIndexNames = new Set(
+		getStorageIndexDefinitions(currentIndexes, options).map((entry) =>
+			generateIndexName(pluginId, collection, entry.fields, { unique: entry.unique }),
+		),
+	);
 
 	// Get existing indexes from tracking table
 	const existingIndexes = await db
@@ -204,8 +201,9 @@ export async function removeOrphanedIndexes(
 	for (const { index_name } of existingIndexes) {
 		if (!currentIndexNames.has(index_name)) {
 			try {
-				// Drop the index
-				await generateDropIndexSql(index_name).execute(db);
+				const drop = () => generateDropIndexSql(index_name).execute(db);
+				if (options?.trackDrop) await options.trackDrop(drop);
+				else await drop();
 
 				// Remove from tracking table
 				await db
@@ -236,22 +234,84 @@ export async function syncStorageIndexes(
 	pluginId: string,
 	collection: string,
 	indexes: Array<string | string[]>,
-	options?: { uniqueIndexes?: Array<string | string[]> },
+	options?: { uniqueIndexes?: Array<string | string[]> } & StorageIndexSyncOptions,
 ): Promise<{
 	created: string[];
 	removed: string[];
 	errors: Array<{ index: string; error: string }>;
 }> {
-	const [createResult, removeResult] = await Promise.all([
-		createStorageIndexes(db, pluginId, collection, indexes, options),
-		removeOrphanedIndexes(db, pluginId, collection, indexes, options),
-	]);
+	// A truncated legacy name can equal a new short name on PostgreSQL.
+	// Drop stale indexes first so IF NOT EXISTS cannot reuse the wrong index.
+	const removeResult = await removeOrphanedIndexes(db, pluginId, collection, indexes, options);
+	const createResult = await createStorageIndexes(db, pluginId, collection, indexes, options);
 
 	return {
 		created: createResult.created,
 		removed: removeResult.removed,
 		errors: [...createResult.errors, ...removeResult.errors],
 	};
+}
+
+export interface StorageIndexSyncResult {
+	/** True only when every declared index for every passed plugin was materialized. */
+	ok: boolean;
+	/** Per-index failures, with enough context to identify which plugin/collection failed. */
+	errors: Array<{ pluginId: string; collection: string; index: string; error: string }>;
+}
+
+/**
+ * Materialize the storage indexes a set of plugins declare in their
+ * manifests. Failures are logged per collection and returned in the result so
+ * callers can decide whether to treat the sync as complete.
+ */
+export async function syncDeclaredStorageIndexes(
+	db: Kysely<Database>,
+	plugins: Array<{
+		id: string;
+		storage?: Record<
+			string,
+			{ indexes: Array<string | string[]>; uniqueIndexes?: Array<string | string[]> }
+		>;
+	}>,
+	options?: StorageIndexSyncOptions,
+): Promise<StorageIndexSyncResult> {
+	const errors: StorageIndexSyncResult["errors"] = [];
+
+	for (const plugin of plugins) {
+		for (const [collection, config] of Object.entries(plugin.storage ?? {})) {
+			try {
+				const result = await syncStorageIndexes(db, plugin.id, collection, config.indexes, {
+					uniqueIndexes: config.uniqueIndexes,
+					trackDrop: options?.trackDrop,
+				});
+				for (const failure of result.errors) {
+					console.error(
+						`[plugins] Failed to sync storage index ${failure.index} for ${plugin.id}/${collection}: ${failure.error}`,
+					);
+					errors.push({
+						pluginId: plugin.id,
+						collection,
+						index: failure.index,
+						error: failure.error,
+					});
+				}
+			} catch (error) {
+				const message = error instanceof Error ? error.message : String(error);
+				console.error(
+					`[plugins] Failed to sync storage indexes for ${plugin.id}/${collection}:`,
+					error,
+				);
+				errors.push({
+					pluginId: plugin.id,
+					collection,
+					index: "(sync)",
+					error: message,
+				});
+			}
+		}
+	}
+
+	return { ok: errors.length === 0, errors };
 }
 
 /**
