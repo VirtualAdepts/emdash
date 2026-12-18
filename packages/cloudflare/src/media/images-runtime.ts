@@ -6,6 +6,8 @@
  */
 
 import { env } from "cloudflare:workers";
+import { apiPath, pathSegments, tryPath, upstreamPath, withQuery } from "emdash/internal/api-path";
+import { configuredOrigin, hostFetch } from "emdash/internal/egress";
 import type {
 	MediaProvider,
 	MediaListOptions,
@@ -17,13 +19,16 @@ import type {
 
 import type { CloudflareImagesConfig } from "./images.js";
 
+const CLOUDFLARE_API = configuredOrigin("https://api.cloudflare.com");
+
 /** Safely extract a number from an unknown value */
 function toNumber(value: unknown): number | undefined {
 	return typeof value === "number" ? value : undefined;
 }
 
 /**
- * Resolve a config value, checking env var if direct value not provided
+ * Resolve a config value. Falls back to process.env because EmDash also runs
+ * on the Node adapter, where there is no Workers binding to read.
  */
 function resolveEnvValue(
 	directValue: string | undefined,
@@ -33,8 +38,10 @@ function resolveEnvValue(
 ): string {
 	if (directValue) return directValue;
 	const envVar = envVarName || defaultEnvVar;
-	// eslint-disable-next-line typescript-eslint(no-unsafe-type-assertion) -- Worker binding accessed from untyped env object
-	const value = (env as Record<string, string | undefined>)[envVar];
+	// eslint-disable-next-line typescript/no-unsafe-type-assertion -- Worker binding accessed from untyped env object
+	const workersValue = (env as Record<string, string | undefined>)[envVar];
+	const nodeValue = typeof process !== "undefined" && process.env ? process.env[envVar] : undefined;
+	const value = workersValue ?? nodeValue;
 	if (!value) {
 		throw new Error(
 			`${serviceName}: Missing ${envVar}. Set it as an environment variable or provide it directly in config.`,
@@ -62,22 +69,28 @@ export const createMediaProvider: CreateMediaProviderFn<CloudflareImagesConfig> 
 	const getApiToken = () =>
 		resolveEnvValue(config.apiToken, config.apiTokenEnvVar, "CF_IMAGES_TOKEN", "Cloudflare Images");
 	const getApiBase = () =>
-		`https://api.cloudflare.com/client/v4/accounts/${getAccountId()}/images/v1`;
+		upstreamPath`https://api.cloudflare.com/client/v4/accounts/${getAccountId()}/images/v1`;
 	const getHeaders = () => ({ Authorization: `Bearer ${getApiToken()}` });
 	const getDeliveryBase = () =>
 		deliveryDomain ? `https://${deliveryDomain}` : "https://imagedelivery.net";
 
+	// Custom image IDs may contain `/` subpaths, and variants use `=` and `,` as separators.
+	// The segment-safe encoding keeps every character an ID or variant is delivered with today.
+	const deliveryUrl = (imageId: string, variant: string): string => {
+		const path = tryPath(() => apiPath`/${getAccountHash()}/${pathSegments(imageId)}/${variant}`);
+		return path === undefined ? "" : `${getDeliveryBase()}${path}`;
+	};
+
 	// Build a delivery URL with flexible variant transforms
 	const buildUrl = (imageId: string, transforms?: { w?: number; h?: number; fit?: string }) => {
-		const base = `${getDeliveryBase()}/${getAccountHash()}/${imageId}`;
 		if (!transforms || Object.keys(transforms).length === 0) {
-			return `${base}/${defaultVariant}`;
+			return deliveryUrl(imageId, defaultVariant);
 		}
 		const parts: string[] = [];
 		if (transforms.w) parts.push(`w=${transforms.w}`);
 		if (transforms.h) parts.push(`h=${transforms.h}`);
 		if (transforms.fit) parts.push(`fit=${transforms.fit}`);
-		return `${base}/${parts.join(",")}`;
+		return deliveryUrl(imageId, parts.join(","));
 	};
 
 	// Fetch image dimensions via the format=json delivery endpoint
@@ -85,9 +98,10 @@ export const createMediaProvider: CreateMediaProviderFn<CloudflareImagesConfig> 
 	const fetchDimensions = async (
 		imageId: string,
 	): Promise<{ width: number; height: number } | null> => {
-		const url = `${getDeliveryBase()}/${getAccountHash()}/${imageId}/format=json`;
+		const url = deliveryUrl(imageId, "format=json");
+		if (!url) return null;
 		try {
-			const response = await fetch(url);
+			const response = await hostFetch(url, configuredOrigin(getDeliveryBase()));
 			if (!response.ok) return null;
 			const data: ImageJsonResponse = await response.json();
 			return { width: data.width, height: data.height };
@@ -109,8 +123,8 @@ export const createMediaProvider: CreateMediaProviderFn<CloudflareImagesConfig> 
 				params.set("per_page", String(options.limit));
 			}
 
-			const url = `${apiBase}?${params}`;
-			const response = await fetch(url, { headers });
+			const url = String(withQuery(apiBase, params));
+			const response = await hostFetch(url, CLOUDFLARE_API, { headers });
 
 			if (!response.ok) {
 				throw new Error(`Cloudflare Images API error: ${response.status}`);
@@ -164,8 +178,8 @@ export const createMediaProvider: CreateMediaProviderFn<CloudflareImagesConfig> 
 			const apiBase = getApiBase();
 			const headers = getHeaders();
 
-			const url = `${apiBase}/${id}`;
-			const response = await fetch(url, { headers });
+			const url = String(apiPath`${apiBase}/${pathSegments(id)}`);
+			const response = await hostFetch(url, CLOUDFLARE_API, { headers });
 
 			if (!response.ok) {
 				if (response.status === 404) return null;
@@ -222,7 +236,7 @@ export const createMediaProvider: CreateMediaProviderFn<CloudflareImagesConfig> 
 				formData.append("metadata", JSON.stringify(metadata));
 			}
 
-			const response = await fetch(apiBase, {
+			const response = await hostFetch(String(apiBase), CLOUDFLARE_API, {
 				method: "POST",
 				headers: {
 					Authorization: `Bearer ${apiToken}`,
@@ -263,10 +277,14 @@ export const createMediaProvider: CreateMediaProviderFn<CloudflareImagesConfig> 
 			const apiBase = getApiBase();
 			const headers = getHeaders();
 
-			const response = await fetch(`${apiBase}/${id}`, {
-				method: "DELETE",
-				headers,
-			});
+			const response = await hostFetch(
+				String(apiPath`${apiBase}/${pathSegments(id)}`),
+				CLOUDFLARE_API,
+				{
+					method: "DELETE",
+					headers,
+				},
+			);
 
 			if (!response.ok && response.status !== 404) {
 				throw new Error(`Cloudflare Images delete failed: ${response.status}`);
@@ -274,10 +292,6 @@ export const createMediaProvider: CreateMediaProviderFn<CloudflareImagesConfig> 
 		},
 
 		getEmbed(value: MediaValue, options?: EmbedOptions): EmbedResult {
-			const accountHash = getAccountHash();
-			const deliveryBase = getDeliveryBase();
-			const baseUrl = `${deliveryBase}/${accountHash}/${value.id}`;
-
 			// Helper to build URL with transforms
 			const buildSrc = (opts: { width?: number; height?: number; format?: string }) => {
 				const t: string[] = [];
@@ -285,7 +299,7 @@ export const createMediaProvider: CreateMediaProviderFn<CloudflareImagesConfig> 
 				if (opts.height) t.push(`h=${opts.height}`);
 				if (opts.format) t.push(`f=${opts.format}`);
 				t.push("fit=scale-down");
-				return `${baseUrl}/${t.join(",")}`;
+				return deliveryUrl(value.id, t.join(","));
 			};
 
 			// Build src URL - always include transforms (CF Images requires a variant)

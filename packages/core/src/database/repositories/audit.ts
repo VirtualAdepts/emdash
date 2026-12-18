@@ -14,7 +14,18 @@ export type AuditAction =
 	| "logout"
 	| "password_change"
 	| "settings_update"
-	| "schema_change";
+	| "cache_invalidate"
+	| "schema_change"
+	| "plugin_tool_invoke"
+	| "transfer_export_create"
+	| "transfer_import_create"
+	| "transfer_import_execute"
+	| "transfer_import_cancel"
+	| "transfer_import_abandon"
+	| "transfer_import_complete"
+	| "transfer_import_fail"
+	| "transfer_approval_approve"
+	| "transfer_approval_deny";
 
 export type AuditStatus = "success" | "failure" | "denied";
 
@@ -143,14 +154,12 @@ export class AuditRepository {
 
 		if (query.cursor) {
 			const decoded = decodeCursor(query.cursor);
-			if (decoded) {
-				q = q.where((eb) =>
-					eb.or([
-						eb("timestamp", "<", decoded.orderValue),
-						eb.and([eb("timestamp", "=", decoded.orderValue), eb("id", "<", decoded.id)]),
-					]),
-				);
-			}
+			q = q.where((eb) =>
+				eb.or([
+					eb("timestamp", "<", decoded.orderValue),
+					eb.and([eb("timestamp", "=", decoded.orderValue), eb("id", "<", decoded.id)]),
+				]),
+			);
 		}
 
 		const rows = await q.execute();
@@ -282,12 +291,12 @@ export class AuditRepository {
 			timestamp: row.timestamp,
 			actorId: row.actor_id,
 			actorIp: row.actor_ip,
-			// eslint-disable-next-line typescript-eslint(no-unsafe-type-assertion) -- DB stores string; validated at insert but linter can't follow
+			// eslint-disable-next-line typescript/no-unsafe-type-assertion -- DB stores string; validated at insert but linter can't follow
 			action: row.action as AuditAction,
 			resourceType: row.resource_type,
 			resourceId: row.resource_id,
 			details: row.details ? JSON.parse(row.details) : null,
-			// eslint-disable-next-line typescript-eslint(no-unsafe-type-assertion) -- DB stores string; validated at insert but linter can't follow
+			// eslint-disable-next-line typescript/no-unsafe-type-assertion -- DB stores string; validated at insert but linter can't follow
 			status: row.status as AuditStatus | null,
 		};
 	}

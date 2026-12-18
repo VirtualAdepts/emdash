@@ -8,9 +8,10 @@
  * the pipeline was constructed once at startup and never rebuilt.
  */
 
-import Database from "better-sqlite3";
 import { Kysely, SqliteDialect } from "kysely";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+
+import { NodeSqliteCompatDatabase as Database } from "#node-sqlite";
 
 import { createHookPipeline, resolveExclusiveHooks } from "../../../src/plugins/hooks.js";
 import type { ResolvedPlugin, ResolvedHook, ContentHookEvent } from "../../../src/plugins/types.js";
@@ -74,6 +75,7 @@ describe("HookPipeline rebuild on plugin disable/enable (#105)", () => {
 	});
 
 	it("hooks from disabled plugin do not fire after pipeline rebuild", async () => {
+		const fieldSlugs = new Set(["title", "pluginA", "pluginB"]);
 		const handlerA = vi.fn(async (event: ContentHookEvent) => ({
 			...event.content,
 			pluginA: true,
@@ -85,7 +87,7 @@ describe("HookPipeline rebuild on plugin disable/enable (#105)", () => {
 
 		const pluginA = createTestPlugin({
 			id: "plugin-a",
-			capabilities: ["write:content"],
+			capabilities: ["content:write"],
 			hooks: {
 				"content:beforeSave": createTestHook("plugin-a", handlerA),
 			},
@@ -93,7 +95,7 @@ describe("HookPipeline rebuild on plugin disable/enable (#105)", () => {
 
 		const pluginB = createTestPlugin({
 			id: "plugin-b",
-			capabilities: ["write:content"],
+			capabilities: ["content:write"],
 			hooks: {
 				"content:beforeSave": createTestHook("plugin-b", handlerB),
 			},
@@ -107,7 +109,15 @@ describe("HookPipeline rebuild on plugin disable/enable (#105)", () => {
 		expect(pipeline1.getHookCount("content:beforeSave")).toBe(2);
 
 		// Run hooks — both should fire
-		const result1 = await pipeline1.runContentBeforeSave({ title: "test" }, "posts", true);
+		const result1 = await pipeline1.runContentBeforeSave(
+			{ title: "test" },
+			"posts",
+			true,
+			undefined,
+			undefined,
+			{},
+			fieldSlugs,
+		);
 		expect(handlerA).toHaveBeenCalledTimes(1);
 		expect(handlerB).toHaveBeenCalledTimes(1);
 		expect(result1.content).toEqual({ title: "test", pluginA: true, pluginB: true });
@@ -122,13 +132,22 @@ describe("HookPipeline rebuild on plugin disable/enable (#105)", () => {
 		expect(pipeline2.getHookCount("content:beforeSave")).toBe(1);
 
 		// Run hooks — only plugin-a should fire
-		const result2 = await pipeline2.runContentBeforeSave({ title: "test" }, "posts", true);
+		const result2 = await pipeline2.runContentBeforeSave(
+			{ title: "test" },
+			"posts",
+			true,
+			undefined,
+			undefined,
+			{},
+			fieldSlugs,
+		);
 		expect(handlerA).toHaveBeenCalledTimes(1);
 		expect(handlerB).not.toHaveBeenCalled();
 		expect(result2.content).toEqual({ title: "test", pluginA: true });
 	});
 
 	it("hooks from re-enabled plugin fire after pipeline rebuild", async () => {
+		const fieldSlugs = new Set(["title", "pluginA", "pluginB"]);
 		const handlerA = vi.fn(async (event: ContentHookEvent) => ({
 			...event.content,
 			pluginA: true,
@@ -140,7 +159,7 @@ describe("HookPipeline rebuild on plugin disable/enable (#105)", () => {
 
 		const pluginA = createTestPlugin({
 			id: "plugin-a",
-			capabilities: ["write:content"],
+			capabilities: ["content:write"],
 			hooks: {
 				"content:beforeSave": createTestHook("plugin-a", handlerA),
 			},
@@ -148,7 +167,7 @@ describe("HookPipeline rebuild on plugin disable/enable (#105)", () => {
 
 		const pluginB = createTestPlugin({
 			id: "plugin-b",
-			capabilities: ["write:content"],
+			capabilities: ["content:write"],
 			hooks: {
 				"content:beforeSave": createTestHook("plugin-b", handlerB),
 			},
@@ -158,7 +177,15 @@ describe("HookPipeline rebuild on plugin disable/enable (#105)", () => {
 
 		// Start with only plugin-a (plugin-b is disabled)
 		const pipeline1 = createHookPipeline([pluginA], { db });
-		const result1 = await pipeline1.runContentBeforeSave({ title: "test" }, "posts", true);
+		const result1 = await pipeline1.runContentBeforeSave(
+			{ title: "test" },
+			"posts",
+			true,
+			undefined,
+			undefined,
+			{},
+			fieldSlugs,
+		);
 		expect(handlerA).toHaveBeenCalledTimes(1);
 		expect(handlerB).not.toHaveBeenCalled();
 		expect(result1.content).toEqual({ title: "test", pluginA: true });
@@ -167,7 +194,15 @@ describe("HookPipeline rebuild on plugin disable/enable (#105)", () => {
 
 		// Re-enable plugin-b: rebuild pipeline with both
 		const pipeline2 = createHookPipeline(allPlugins, { db });
-		const result2 = await pipeline2.runContentBeforeSave({ title: "test" }, "posts", true);
+		const result2 = await pipeline2.runContentBeforeSave(
+			{ title: "test" },
+			"posts",
+			true,
+			undefined,
+			undefined,
+			{},
+			fieldSlugs,
+		);
 		expect(handlerA).toHaveBeenCalledTimes(1);
 		expect(handlerB).toHaveBeenCalledTimes(1);
 		expect(result2.content).toEqual({ title: "test", pluginA: true, pluginB: true });
@@ -179,7 +214,7 @@ describe("HookPipeline rebuild on plugin disable/enable (#105)", () => {
 
 		const pluginA = createTestPlugin({
 			id: "provider-a",
-			capabilities: ["email:provide"],
+			capabilities: ["hooks.email-transport:register"],
 			hooks: {
 				"email:deliver": createTestHook("provider-a", handlerA, { exclusive: true }),
 			},
@@ -187,7 +222,7 @@ describe("HookPipeline rebuild on plugin disable/enable (#105)", () => {
 
 		const pluginB = createTestPlugin({
 			id: "provider-b",
-			capabilities: ["email:provide"],
+			capabilities: ["hooks.email-transport:register"],
 			hooks: {
 				"email:deliver": createTestHook("provider-b", handlerB, { exclusive: true }),
 			},
@@ -227,7 +262,7 @@ describe("HookPipeline rebuild on plugin disable/enable (#105)", () => {
 
 		const plugin = createTestPlugin({
 			id: "only-plugin",
-			capabilities: ["write:content"],
+			capabilities: ["content:write"],
 			hooks: {
 				"content:beforeSave": createTestHook("only-plugin", handler),
 			},

@@ -1,6 +1,9 @@
-import { Input, Switch } from "@cloudflare/kumo";
-import type { Element } from "@emdash-cms/blocks";
+import { Input, Select, Switch } from "@cloudflare/kumo";
+import { findDarkVariantErrors, type Element } from "@emdash-cms/blocks";
+import { useLingui } from "@lingui/react/macro";
 import * as React from "react";
+
+import { BlockKitMediaPickerField } from "./BlockKitMediaPickerField";
 
 interface BlockKitFieldWidgetProps {
 	label: string;
@@ -29,26 +32,48 @@ export function BlockKitFieldWidget({
 
 	const handleElementChange = React.useCallback(
 		(actionId: string, elementValue: unknown) => {
-			onChange({ ...objRef.current, [actionId]: elementValue });
+			objRef.current = { ...objRef.current, [actionId]: elementValue };
+			onChange(objRef.current);
+		},
+		[onChange],
+	);
+
+	const handleElementChangeMany = React.useCallback(
+		(patch: Record<string, unknown>) => {
+			objRef.current = { ...objRef.current, ...patch };
+			onChange(objRef.current);
 		},
 		[onChange],
 	);
 
 	// Filter out elements without action_id -- they can't be mapped to values
 	const validElements = elements.filter((el) => el.action_id);
+	const invalidDarkIndices = React.useMemo(
+		() => new Set(findDarkVariantErrors(validElements).map((issue) => issue.index)),
+		[validElements],
+	);
 
 	return (
 		<div>
-			<span className="text-sm font-medium leading-none">{label}</span>
+			<span className="text-base font-medium leading-5 text-kumo-default">{label}</span>
 			<div className="mt-2 space-y-3">
-				{validElements.map((el) => (
-					<BlockKitFieldElement
-						key={el.action_id}
-						element={el}
-						value={obj[el.action_id]}
-						onChange={handleElementChange}
-					/>
-				))}
+				{validElements.map((el, index) => {
+					const darkActionId =
+						el.type === "media_picker" && el.dark_action_id && !invalidDarkIndices.has(index)
+							? el.dark_action_id
+							: undefined;
+					return (
+						<BlockKitFieldElement
+							key={el.action_id}
+							element={el}
+							value={obj[el.action_id]}
+							darkActionId={darkActionId}
+							darkValue={darkActionId ? obj[darkActionId] : undefined}
+							onChange={handleElementChange}
+							onChangeMany={handleElementChangeMany}
+						/>
+					);
+				})}
 			</div>
 		</div>
 	);
@@ -57,12 +82,19 @@ export function BlockKitFieldWidget({
 function BlockKitFieldElement({
 	element,
 	value,
+	darkActionId,
+	darkValue,
 	onChange,
+	onChangeMany,
 }: {
 	element: Element;
 	value: unknown;
+	darkActionId?: string;
+	darkValue?: unknown;
 	onChange: (actionId: string, value: unknown) => void;
+	onChangeMany?: (patch: Record<string, unknown>) => void;
 }) {
+	const { t } = useLingui();
 	switch (element.type) {
 		case "text_input":
 			return (
@@ -78,6 +110,9 @@ function BlockKitFieldElement({
 				<Input
 					label={element.label}
 					type="number"
+					step="any"
+					min={element.min}
+					max={element.max}
 					value={typeof value === "number" ? String(value) : ""}
 					onChange={(e) => {
 						const n = Number(e.target.value);
@@ -96,27 +131,35 @@ function BlockKitFieldElement({
 		case "select": {
 			const options = Array.isArray(element.options) ? element.options : [];
 			return (
-				<div>
-					<label className="text-sm font-medium mb-1.5 block">{element.label}</label>
-					<select
-						className="flex w-full rounded-md border border-kumo-line bg-transparent px-3 py-2 text-sm"
-						value={typeof value === "string" ? value : ""}
-						onChange={(e) => onChange(element.action_id, e.target.value)}
-					>
-						<option value="">Select...</option>
-						{options.map((opt) => (
-							<option key={opt.value} value={opt.value}>
-								{opt.label}
-							</option>
-						))}
-					</select>
-				</div>
+				<Select
+					label={element.label}
+					value={typeof value === "string" ? value : ""}
+					onValueChange={(v) => onChange(element.action_id, v ?? "")}
+					items={{
+						"": t`Select...`,
+						...Object.fromEntries(options.map((opt) => [opt.value, opt.label])),
+					}}
+				/>
 			);
 		}
+		case "media_picker":
+			return (
+				<BlockKitMediaPickerField
+					actionId={element.action_id}
+					label={element.label}
+					placeholder={element.placeholder}
+					mimeTypeFilter={element.mime_type_filter}
+					value={value}
+					onChange={onChange}
+					darkActionId={darkActionId}
+					darkValue={darkValue}
+					onChangeMany={onChangeMany}
+				/>
+			);
 		default:
 			return (
-				<div className="text-sm text-kumo-subtle">
-					Unsupported widget element type: {(element as { type: string }).type}
+				<div className="text-xs leading-4 text-kumo-subtle">
+					{t`Unsupported widget element type: ${(element as { type: string }).type}`}
 				</div>
 			);
 	}

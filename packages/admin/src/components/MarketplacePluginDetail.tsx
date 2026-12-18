@@ -12,30 +12,24 @@
 
 import { Badge, Button } from "@cloudflare/kumo";
 import { useLingui } from "@lingui/react/macro";
-import {
-	ArrowLeft,
-	DownloadSimple,
-	GithubLogo,
-	Globe,
-	ShieldCheck,
-	Warning,
-	CaretLeft,
-	CaretRight,
-	X,
-} from "@phosphor-icons/react";
+import { DownloadSimple, GithubLogo, Globe, ShieldCheck, Warning, X } from "@phosphor-icons/react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import DOMPurify from "dompurify";
-import { Marked, Renderer } from "marked";
 import * as React from "react";
 
 import {
 	fetchMarketplacePlugin,
 	installMarketplacePlugin,
+	PluginInstallConsentRequiredError,
+	PluginMcpConsentRequiredError,
 	uninstallMarketplacePlugin,
 	describeCapability,
+	type PluginMcpConsentTool,
 } from "../lib/api/marketplace.js";
-import { SAFE_URL_RE, isSafeUrl, safeIconUrl } from "../lib/url.js";
+import { renderMarkdown } from "../lib/markdown.js";
+import { isSafeUrl, safeIconUrl } from "../lib/url.js";
+import { formatDate, isolate } from "../lib/utils.js";
+import { ArrowPrev, CaretNext, CaretPrev } from "./ArrowIcons.js";
 import { CapabilityConsentDialog } from "./CapabilityConsentDialog.js";
 import { getMutationError } from "./DialogError.js";
 import { AuditBadge } from "./MarketplaceBrowse.js";
@@ -51,9 +45,11 @@ export function MarketplacePluginDetail({
 	pluginId,
 	installedPluginIds = new Set(),
 }: MarketplacePluginDetailProps) {
-	const { t } = useLingui();
+	const { t, i18n } = useLingui();
 	const queryClient = useQueryClient();
 	const [showConsent, setShowConsent] = React.useState(false);
+	const [mcpConsentTools, setMcpConsentTools] = React.useState<PluginMcpConsentTool[]>([]);
+	const [publicRouteConsent, setPublicRouteConsent] = React.useState<string[]>([]);
 	const [showUninstallConfirm, setShowUninstallConfirm] = React.useState(false);
 	const [lightboxIndex, setLightboxIndex] = React.useState<number | null>(null);
 
@@ -70,12 +66,28 @@ export function MarketplacePluginDetail({
 		mutationFn: () =>
 			installMarketplacePlugin(pluginId, {
 				version: plugin?.latestVersion?.version,
+				confirmMcpTools: mcpConsentTools.length > 0,
+				acknowledgedPublicRoutes: publicRouteConsent,
 			}),
 		onSuccess: () => {
 			setShowConsent(false);
+			setMcpConsentTools([]);
+			setPublicRouteConsent([]);
 			void queryClient.invalidateQueries({ queryKey: ["plugins"] });
 			void queryClient.invalidateQueries({ queryKey: ["manifest"] });
 			void queryClient.invalidateQueries({ queryKey: ["marketplace"] });
+		},
+		onError: (mutationError) => {
+			if (mutationError instanceof PluginInstallConsentRequiredError) {
+				setMcpConsentTools(mutationError.tools);
+				setPublicRouteConsent(mutationError.newlyPublicRoutes);
+				setShowConsent(true);
+				return;
+			}
+			if (mutationError instanceof PluginMcpConsentRequiredError) {
+				setMcpConsentTools(mutationError.tools);
+				setShowConsent(true);
+			}
 		},
 	});
 
@@ -121,7 +133,7 @@ export function MarketplacePluginDetail({
 					<p className="mt-1 text-sm text-kumo-subtle">
 						{error instanceof Error ? error.message : t`Plugin not found`}
 					</p>
-					<Link to="/plugins/marketplace" className="mt-4 inline-block text-kumo-brand text-sm">
+					<Link to="/plugins/marketplace" className="mt-4 inline-block text-kumo-link text-sm">
 						{t`Back to marketplace`}
 					</Link>
 				</div>
@@ -152,16 +164,16 @@ export function MarketplacePluginDetail({
 							aria-label={isImageFlagged ? t`Icon blurred due to image audit` : undefined}
 						/>
 					) : (
-						<div className="flex h-16 w-16 items-center justify-center rounded-xl bg-kumo-brand/10 text-kumo-brand text-2xl font-bold">
+						<div className="flex h-16 w-16 items-center justify-center rounded-xl bg-kumo-brand/10 text-kumo-link text-2xl font-bold">
 							{plugin.name.charAt(0).toUpperCase()}
 						</div>
 					)}
 
 					<div>
-						<h1 className="text-2xl font-bold">{plugin.name}</h1>
+						<h1 className="text-2xl font-semibold leading-tight">{plugin.name}</h1>
 						<div className="mt-1 flex items-center gap-2 text-sm text-kumo-subtle">
 							<span>{plugin.author.name}</span>
-							{plugin.author.verified && <ShieldCheck className="h-4 w-4 text-kumo-brand" />}
+							{plugin.author.verified && <ShieldCheck className="h-4 w-4 text-kumo-link" />}
 							{latest && (
 								<>
 									<span aria-hidden="true">&middot;</span>
@@ -198,8 +210,7 @@ export function MarketplacePluginDetail({
 							<span className="text-xs text-kumo-danger">{t`Failed security audit`}</span>
 						</div>
 					) : (
-						<Button onClick={() => setShowConsent(true)}>
-							<DownloadSimple className="me-2 h-4 w-4" />
+						<Button onClick={() => setShowConsent(true)} icon={<DownloadSimple />}>
 							{t`Install`}
 						</Button>
 					)}
@@ -210,7 +221,7 @@ export function MarketplacePluginDetail({
 			<div className="flex flex-wrap items-center gap-4 rounded-lg border bg-kumo-tint/30 p-3 text-sm">
 				<div className="flex items-center gap-1.5">
 					<DownloadSimple className="h-4 w-4 text-kumo-subtle" />
-					<span>{t`${plugin.installCount.toLocaleString()} installs`}</span>
+					<span>{t`${plugin.installCount.toLocaleString(i18n.locale)} installs`}</span>
 				</div>
 				{latest?.audit && <AuditBadge verdict={latest.audit.verdict} />}
 				{plugin.license && <span className="text-kumo-subtle">{plugin.license}</span>}
@@ -219,7 +230,7 @@ export function MarketplacePluginDetail({
 						href={plugin.repositoryUrl}
 						target="_blank"
 						rel="noopener noreferrer"
-						className="flex items-center gap-1 text-kumo-brand hover:underline"
+						className="flex items-center gap-1 text-kumo-link hover:underline"
 					>
 						<GithubLogo className="h-4 w-4" />
 						{t`Source`}
@@ -230,7 +241,7 @@ export function MarketplacePluginDetail({
 						href={plugin.homepageUrl}
 						target="_blank"
 						rel="noopener noreferrer"
-						className="flex items-center gap-1 text-kumo-brand hover:underline"
+						className="flex items-center gap-1 text-kumo-link hover:underline"
 					>
 						<Globe className="h-4 w-4" />
 						{t`Website`}
@@ -290,7 +301,7 @@ export function MarketplacePluginDetail({
 							<ul className="space-y-1.5">
 								{plugin.capabilities.map((cap) => (
 									<li key={cap} className="flex items-start gap-2 text-xs text-kumo-subtle">
-										<ShieldCheck className="mt-0.5 h-3 w-3 shrink-0 text-kumo-brand" />
+										<ShieldCheck className="mt-0.5 h-3 w-3 shrink-0 text-kumo-link" />
 										<span>{describeCapability(cap)}</span>
 									</li>
 								))}
@@ -334,7 +345,7 @@ export function MarketplacePluginDetail({
 								{latest.minEmDashVersion && (
 									<div>{t`Requires EmDash ${latest.minEmDashVersion}`}</div>
 								)}
-								<div>{t`Published ${new Date(latest.publishedAt).toLocaleDateString()}`}</div>
+								<div>{t`Published ${isolate(formatDate(latest.publishedAt, i18n.locale))}`}</div>
 								{latest.bundleSize > 0 && <div>{formatBytes(latest.bundleSize)}</div>}
 							</div>
 						</div>
@@ -348,12 +359,20 @@ export function MarketplacePluginDetail({
 					mode="install"
 					pluginName={plugin.name}
 					capabilities={plugin.capabilities}
+					mcpTools={mcpConsentTools}
+					newlyPublicRoutes={publicRouteConsent}
 					auditVerdict={latest?.audit?.verdict}
 					isPending={installMutation.isPending}
-					error={getMutationError(installMutation.error)}
+					error={
+						installMutation.error instanceof PluginMcpConsentRequiredError
+							? null
+							: getMutationError(installMutation.error)
+					}
 					onConfirm={() => installMutation.mutate()}
 					onCancel={() => {
 						setShowConsent(false);
+						setMcpConsentTools([]);
+						setPublicRouteConsent([]);
 						installMutation.reset();
 					}}
 				/>
@@ -364,7 +383,7 @@ export function MarketplacePluginDetail({
 				<UninstallConfirmDialog
 					pluginName={plugin.name}
 					isPending={uninstallMutation.isPending}
-					error={getMutationError(uninstallMutation.error)}
+					error={uninstallMutation.error}
 					onConfirm={(deleteData) => uninstallMutation.mutate(deleteData)}
 					onCancel={() => {
 						setShowUninstallConfirm(false);
@@ -398,7 +417,7 @@ function BackLink() {
 			to="/plugins/marketplace"
 			className="inline-flex items-center gap-1 text-sm text-kumo-subtle hover:text-kumo-default"
 		>
-			<ArrowLeft className="h-4 w-4" />
+			<ArrowPrev className="h-4 w-4" />
 			{t`Back to marketplace`}
 		</Link>
 	);
@@ -455,7 +474,7 @@ function ScreenshotLightbox({
 					className="absolute start-4 rounded-full bg-black/50 p-2 text-white hover:bg-black/70"
 					aria-label={t`Previous screenshot`}
 				>
-					<CaretLeft className="h-5 w-5" />
+					<CaretPrev className="h-5 w-5" />
 				</button>
 			)}
 
@@ -473,7 +492,7 @@ function ScreenshotLightbox({
 					className="absolute end-4 rounded-full bg-black/50 p-2 text-white hover:bg-black/70"
 					aria-label={t`Next screenshot`}
 				>
-					<CaretRight className="h-5 w-5" />
+					<CaretNext className="h-5 w-5" />
 				</button>
 			)}
 
@@ -488,79 +507,6 @@ function ScreenshotLightbox({
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// Markdown rendering (via marked, raw HTML blocked, sanitized with DOMPurify)
-// ---------------------------------------------------------------------------
-
-const HTML_ESCAPE_MAP: Record<string, string> = {
-	"&": "&amp;",
-	"<": "&lt;",
-	">": "&gt;",
-	'"': "&quot;",
-	"'": "&#39;",
-};
-
-const HTML_ESCAPE_RE = /[&<>"']/g;
-
-function escapeHtml(str: string): string {
-	return str.replace(HTML_ESCAPE_RE, (ch) => HTML_ESCAPE_MAP[ch]!);
-}
-
-const renderer = new Renderer();
-
-renderer.link = ({ href, text }) => {
-	if (!SAFE_URL_RE.test(href)) return escapeHtml(text);
-	return `<a href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">${escapeHtml(text)}</a>`;
-};
-
-renderer.image = ({ text }) => escapeHtml(text);
-
-renderer.html = () => "";
-
-const md = new Marked({ renderer, async: false });
-
-/** Allowed tags and attributes for DOMPurify — only standard markdown output. */
-const SANITIZE_CONFIG = {
-	ALLOWED_TAGS: [
-		"h1",
-		"h2",
-		"h3",
-		"h4",
-		"h5",
-		"h6",
-		"p",
-		"a",
-		"ul",
-		"ol",
-		"li",
-		"blockquote",
-		"pre",
-		"code",
-		"em",
-		"strong",
-		"del",
-		"br",
-		"hr",
-		"table",
-		"thead",
-		"tbody",
-		"tr",
-		"th",
-		"td",
-		"details",
-		"summary",
-		"sup",
-		"sub",
-	],
-	ALLOWED_ATTR: ["href", "target", "rel"],
-};
-
-function renderMarkdown(markdown: string): string {
-	const result = md.parse(markdown);
-	const html = typeof result === "string" ? result : "";
-	return DOMPurify.sanitize(html, SANITIZE_CONFIG);
-}
 
 function formatBytes(bytes: number): string {
 	if (bytes < 1024) return `${bytes} B`;

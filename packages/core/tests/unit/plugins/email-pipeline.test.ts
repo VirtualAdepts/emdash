@@ -10,9 +10,10 @@
  * - Dev console provider captures emails
  */
 
-import Database from "better-sqlite3";
 import { Kysely, SqliteDialect } from "kysely";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+
+import { NodeSqliteCompatDatabase as Database } from "#node-sqlite";
 
 import { runMigrations } from "../../../src/database/migrations/runner.js";
 import type { Database as DbSchema } from "../../../src/database/types.js";
@@ -91,7 +92,7 @@ function createTestMessage(overrides: Partial<EmailMessage> = {}): EmailMessage 
 
 describe("HookPipeline — email:beforeSend", () => {
 	let db: Kysely<DbSchema>;
-	let sqliteDb: Database.Database;
+	let sqliteDb: Database;
 
 	beforeEach(() => {
 		sqliteDb = new Database(":memory:");
@@ -119,14 +120,14 @@ describe("HookPipeline — email:beforeSend", () => {
 
 		const plugin1 = createTestPlugin({
 			id: "plugin-first",
-			capabilities: ["email:intercept"],
+			capabilities: ["hooks.email-events:register"],
 			hooks: {
 				"email:beforeSend": createTestHook("plugin-first", handler1, { priority: 50 }),
 			},
 		});
 		const plugin2 = createTestPlugin({
 			id: "plugin-second",
-			capabilities: ["email:intercept"],
+			capabilities: ["hooks.email-events:register"],
 			hooks: {
 				"email:beforeSend": createTestHook("plugin-second", handler2, { priority: 150 }),
 			},
@@ -150,14 +151,14 @@ describe("HookPipeline — email:beforeSend", () => {
 
 		const plugin1 = createTestPlugin({
 			id: "modifier-1",
-			capabilities: ["email:intercept"],
+			capabilities: ["hooks.email-events:register"],
 			hooks: {
 				"email:beforeSend": createTestHook("modifier-1", handler1, { priority: 50 }),
 			},
 		});
 		const plugin2 = createTestPlugin({
 			id: "modifier-2",
-			capabilities: ["email:intercept"],
+			capabilities: ["hooks.email-events:register"],
 			hooks: {
 				"email:beforeSend": createTestHook("modifier-2", handler2, { priority: 150 }),
 			},
@@ -181,14 +182,14 @@ describe("HookPipeline — email:beforeSend", () => {
 
 		const plugin1 = createTestPlugin({
 			id: "canceller",
-			capabilities: ["email:intercept"],
+			capabilities: ["hooks.email-events:register"],
 			hooks: {
 				"email:beforeSend": createTestHook("canceller", handler1, { priority: 50 }),
 			},
 		});
 		const plugin2 = createTestPlugin({
 			id: "after-cancel",
-			capabilities: ["email:intercept"],
+			capabilities: ["hooks.email-events:register"],
 			hooks: {
 				"email:beforeSend": createTestHook("after-cancel", handler2, { priority: 150 }),
 			},
@@ -211,7 +212,7 @@ describe("HookPipeline — email:beforeSend", () => {
 
 		const plugin = createTestPlugin({
 			id: "source-checker",
-			capabilities: ["email:intercept"],
+			capabilities: ["hooks.email-events:register"],
 			hooks: {
 				"email:beforeSend": createTestHook("source-checker", handler),
 			},
@@ -230,7 +231,7 @@ describe("HookPipeline — email:beforeSend", () => {
 
 describe("HookPipeline — email:afterSend", () => {
 	let db: Kysely<DbSchema>;
-	let sqliteDb: Database.Database;
+	let sqliteDb: Database;
 
 	beforeEach(() => {
 		sqliteDb = new Database(":memory:");
@@ -256,14 +257,14 @@ describe("HookPipeline — email:afterSend", () => {
 
 		const plugin1 = createTestPlugin({
 			id: "logger-a",
-			capabilities: ["email:intercept"],
+			capabilities: ["hooks.email-events:register"],
 			hooks: {
 				"email:afterSend": createTestHook("logger-a", handler1),
 			},
 		});
 		const plugin2 = createTestPlugin({
 			id: "logger-b",
-			capabilities: ["email:intercept"],
+			capabilities: ["hooks.email-events:register"],
 			hooks: {
 				"email:afterSend": createTestHook("logger-b", handler2),
 			},
@@ -285,14 +286,14 @@ describe("HookPipeline — email:afterSend", () => {
 
 		const plugin1 = createTestPlugin({
 			id: "broken-logger",
-			capabilities: ["email:intercept"],
+			capabilities: ["hooks.email-events:register"],
 			hooks: {
 				"email:afterSend": createTestHook("broken-logger", errorHandler, { priority: 50 }),
 			},
 		});
 		const plugin2 = createTestPlugin({
 			id: "good-logger",
-			capabilities: ["email:intercept"],
+			capabilities: ["hooks.email-events:register"],
 			hooks: {
 				"email:afterSend": createTestHook("good-logger", successHandler, { priority: 150 }),
 			},
@@ -317,7 +318,7 @@ describe("HookPipeline — email:afterSend", () => {
 
 describe("EmailPipeline", () => {
 	let db: Kysely<DbSchema>;
-	let sqliteDb: Database.Database;
+	let sqliteDb: Database;
 
 	beforeEach(() => {
 		sqliteDb = new Database(":memory:");
@@ -343,7 +344,7 @@ describe("EmailPipeline", () => {
 
 		const provider = createTestPlugin({
 			id: "test-provider",
-			capabilities: ["email:provide"],
+			capabilities: ["hooks.email-transport:register"],
 			hooks: {
 				"email:deliver": createTestHook("test-provider", deliverHandler, { exclusive: true }),
 			},
@@ -385,7 +386,7 @@ describe("EmailPipeline", () => {
 
 		const middlewarePlugin = createTestPlugin({
 			id: "middleware",
-			capabilities: ["email:intercept"],
+			capabilities: ["hooks.email-events:register"],
 			hooks: {
 				"email:beforeSend": createTestHook("middleware", beforeSendHandler),
 			},
@@ -393,7 +394,7 @@ describe("EmailPipeline", () => {
 
 		const providerPlugin = createTestPlugin({
 			id: "provider",
-			capabilities: ["email:provide"],
+			capabilities: ["hooks.email-transport:register"],
 			hooks: {
 				"email:deliver": createTestHook("provider", deliverHandler, { exclusive: true }),
 			},
@@ -401,7 +402,7 @@ describe("EmailPipeline", () => {
 
 		const loggerPlugin = createTestPlugin({
 			id: "logger",
-			capabilities: ["email:intercept"],
+			capabilities: ["hooks.email-events:register"],
 			hooks: {
 				"email:afterSend": createTestHook("logger", afterSendHandler),
 			},
@@ -431,7 +432,7 @@ describe("EmailPipeline", () => {
 
 		const cancellerPlugin = createTestPlugin({
 			id: "canceller",
-			capabilities: ["email:intercept"],
+			capabilities: ["hooks.email-events:register"],
 			hooks: {
 				"email:beforeSend": createTestHook(
 					"canceller",
@@ -442,7 +443,7 @@ describe("EmailPipeline", () => {
 
 		const providerPlugin = createTestPlugin({
 			id: "provider",
-			capabilities: ["email:provide"],
+			capabilities: ["hooks.email-transport:register"],
 			hooks: {
 				"email:deliver": createTestHook("provider", deliverHandler, { exclusive: true }),
 			},
@@ -450,7 +451,7 @@ describe("EmailPipeline", () => {
 
 		const loggerPlugin = createTestPlugin({
 			id: "logger",
-			capabilities: ["email:intercept"],
+			capabilities: ["hooks.email-events:register"],
 			hooks: {
 				"email:afterSend": createTestHook("logger", afterSendHandler),
 			},
@@ -479,7 +480,7 @@ describe("EmailPipeline", () => {
 
 		const provider = createTestPlugin({
 			id: "broken-provider",
-			capabilities: ["email:provide"],
+			capabilities: ["hooks.email-transport:register"],
 			hooks: {
 				"email:deliver": createTestHook("broken-provider", deliverHandler, { exclusive: true }),
 			},
@@ -494,6 +495,78 @@ describe("EmailPipeline", () => {
 		);
 	});
 
+	it("delivers cc and replyTo and rejects malformed values", async () => {
+		const deliverHandler = vi.fn(async () => {}) as unknown as EmailDeliverHandler;
+		const provider = createTestPlugin({
+			id: "provider",
+			capabilities: ["hooks.email-transport:register"],
+			hooks: {
+				"email:deliver": createTestHook("provider", deliverHandler, { exclusive: true }),
+			},
+		});
+		const hookPipeline = new HookPipeline([provider], { db });
+		hookPipeline.setExclusiveSelection("email:deliver", "provider");
+		const emailPipeline = new EmailPipeline(hookPipeline);
+
+		await emailPipeline.send(
+			{ ...createTestMessage(), cc: ["team@example.com"], replyTo: "visitor@example.com" },
+			"forms",
+		);
+		expect(deliverHandler).toHaveBeenCalledWith(
+			expect.objectContaining({
+				message: expect.objectContaining({
+					cc: ["team@example.com"],
+					replyTo: "visitor@example.com",
+				}),
+			}),
+			expect.anything(),
+		);
+
+		await expect(
+			emailPipeline.send(
+				{ ...createTestMessage(), cc: "team@example.com" as unknown as string[] },
+				"forms",
+			),
+		).rejects.toThrow("'cc' must be an array of strings");
+		await expect(
+			emailPipeline.send({ ...createTestMessage(), replyTo: 42 as unknown as string }, "forms"),
+		).rejects.toThrow("'replyTo' must be a string");
+	});
+
+	it("logs delivery errors before propagating them", async () => {
+		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+		const deliverHandler: EmailDeliverHandler = async () => {
+			throw new Error("binding.send rejected: sender domain not verified");
+		};
+
+		const provider = createTestPlugin({
+			id: "cloudflare-email",
+			capabilities: ["hooks.email-transport:register"],
+			hooks: {
+				"email:deliver": createTestHook("cloudflare-email", deliverHandler, { exclusive: true }),
+			},
+		});
+
+		const hookPipeline = new HookPipeline([provider], { db });
+		hookPipeline.setExclusiveSelection("email:deliver", "cloudflare-email");
+
+		const emailPipeline = new EmailPipeline(hookPipeline);
+		await expect(
+			emailPipeline.send(createTestMessage({ to: "admin@example.com" }), "system"),
+		).rejects.toThrow("binding.send rejected: sender domain not verified");
+
+		expect(errorSpy).toHaveBeenCalledWith(
+			expect.stringContaining('[email:deliver] Provider "cloudflare-email" failed'),
+			expect.objectContaining({ message: "binding.send rejected: sender domain not verified" }),
+		);
+		expect(errorSpy).toHaveBeenCalledWith(
+			expect.stringContaining("admin@example.com"),
+			expect.anything(),
+		);
+
+		errorSpy.mockRestore();
+	});
+
 	it("afterSend errors do not propagate to caller", async () => {
 		const deliverHandler: EmailDeliverHandler = async () => {};
 		const afterSendHandler: EmailAfterSendHandler = async () => {
@@ -502,14 +575,14 @@ describe("EmailPipeline", () => {
 
 		const provider = createTestPlugin({
 			id: "provider",
-			capabilities: ["email:provide"],
+			capabilities: ["hooks.email-transport:register"],
 			hooks: {
 				"email:deliver": createTestHook("provider", deliverHandler, { exclusive: true }),
 			},
 		});
 		const logger = createTestPlugin({
 			id: "broken-logger",
-			capabilities: ["email:intercept"],
+			capabilities: ["hooks.email-events:register"],
 			hooks: {
 				"email:afterSend": createTestHook("broken-logger", afterSendHandler),
 			},
@@ -624,10 +697,10 @@ describe("definePlugin — email capabilities", () => {
 		const plugin = definePlugin({
 			id: "email-provider",
 			version: "1.0.0",
-			capabilities: ["email:provide"],
+			capabilities: ["hooks.email-transport:register"],
 		});
 
-		expect(plugin.capabilities).toContain("email:provide");
+		expect(plugin.capabilities).toContain("hooks.email-transport:register");
 	});
 
 	it("accepts email:intercept as a valid capability", async () => {
@@ -636,10 +709,10 @@ describe("definePlugin — email capabilities", () => {
 		const plugin = definePlugin({
 			id: "email-interceptor",
 			version: "1.0.0",
-			capabilities: ["email:intercept"],
+			capabilities: ["hooks.email-events:register"],
 		});
 
-		expect(plugin.capabilities).toContain("email:intercept");
+		expect(plugin.capabilities).toContain("hooks.email-events:register");
 	});
 });
 
@@ -649,7 +722,7 @@ describe("definePlugin — email capabilities", () => {
 
 describe("Capability enforcement — email hooks", () => {
 	let db: Kysely<DbSchema>;
-	let sqliteDb: Database.Database;
+	let sqliteDb: Database;
 
 	beforeEach(() => {
 		sqliteDb = new Database(":memory:");
@@ -742,7 +815,7 @@ describe("Capability enforcement — email hooks", () => {
 
 describe("ctx.email gating", () => {
 	let db: Kysely<DbSchema>;
-	let sqliteDb: Database.Database;
+	let sqliteDb: Database;
 
 	beforeEach(async () => {
 		sqliteDb = new Database(":memory:");
@@ -762,7 +835,7 @@ describe("ctx.email gating", () => {
 		const deliverHandler: EmailDeliverHandler = async () => {};
 		const provider = createTestPlugin({
 			id: "provider",
-			capabilities: ["email:provide"],
+			capabilities: ["hooks.email-transport:register"],
 			hooks: {
 				"email:deliver": createTestHook("provider", deliverHandler, { exclusive: true }),
 			},
@@ -788,7 +861,7 @@ describe("ctx.email gating", () => {
 		const deliverHandler: EmailDeliverHandler = async () => {};
 		const provider = createTestPlugin({
 			id: "provider",
-			capabilities: ["email:provide"],
+			capabilities: ["hooks.email-transport:register"],
 			hooks: {
 				"email:deliver": createTestHook("provider", deliverHandler, { exclusive: true }),
 			},
@@ -835,7 +908,7 @@ describe("ctx.email gating", () => {
 
 		const provider = createTestPlugin({
 			id: "provider",
-			capabilities: ["email:provide"],
+			capabilities: ["hooks.email-transport:register"],
 			hooks: {
 				"email:deliver": createTestHook("provider", deliverHandler, { exclusive: true }),
 			},
@@ -865,7 +938,7 @@ describe("ctx.email gating", () => {
 
 describe("Email Pipeline — full integration with PluginManager", () => {
 	let db: Kysely<DbSchema>;
-	let sqliteDb: Database.Database;
+	let sqliteDb: Database;
 
 	beforeEach(async () => {
 		sqliteDb = new Database(":memory:");
@@ -887,7 +960,7 @@ describe("Email Pipeline — full integration with PluginManager", () => {
 		manager.register({
 			id: "email-resend",
 			version: "1.0.0",
-			capabilities: ["network:fetch", "email:provide"],
+			capabilities: ["network:request", "hooks.email-transport:register"],
 			allowedHosts: ["api.resend.com"],
 			hooks: {
 				"email:deliver": {
@@ -910,7 +983,7 @@ describe("Email Pipeline — full integration with PluginManager", () => {
 
 describe("Dev Console — as pipeline provider", () => {
 	let db: Kysely<DbSchema>;
-	let sqliteDb: Database.Database;
+	let sqliteDb: Database;
 
 	beforeEach(async () => {
 		sqliteDb = new Database(":memory:");
@@ -930,7 +1003,7 @@ describe("Dev Console — as pipeline provider", () => {
 	it("sends email through dev console provider end-to-end", async () => {
 		const devProvider = createTestPlugin({
 			id: DEV_CONSOLE_EMAIL_PLUGIN_ID,
-			capabilities: ["email:provide"],
+			capabilities: ["hooks.email-transport:register"],
 			hooks: {
 				"email:deliver": createTestHook(DEV_CONSOLE_EMAIL_PLUGIN_ID, devConsoleEmailDeliver, {
 					exclusive: true,
@@ -959,7 +1032,7 @@ describe("Dev Console — as pipeline provider", () => {
 	it("beforeSend middleware modifies message before dev console receives it", async () => {
 		const footerMiddleware = createTestPlugin({
 			id: "footer-middleware",
-			capabilities: ["email:intercept"],
+			capabilities: ["hooks.email-events:register"],
 			hooks: {
 				"email:beforeSend": createTestHook("footer-middleware", (async (
 					event: EmailBeforeSendEvent,
@@ -974,7 +1047,7 @@ describe("Dev Console — as pipeline provider", () => {
 
 		const devProvider = createTestPlugin({
 			id: DEV_CONSOLE_EMAIL_PLUGIN_ID,
-			capabilities: ["email:provide"],
+			capabilities: ["hooks.email-transport:register"],
 			hooks: {
 				"email:deliver": createTestHook(DEV_CONSOLE_EMAIL_PLUGIN_ID, devConsoleEmailDeliver, {
 					exclusive: true,
@@ -1001,7 +1074,7 @@ describe("Dev Console — as pipeline provider", () => {
 
 describe("EmailPipeline — recursion guard", () => {
 	let db: Kysely<DbSchema>;
-	let sqliteDb: Database.Database;
+	let sqliteDb: Database;
 
 	beforeEach(() => {
 		sqliteDb = new Database(":memory:");
@@ -1028,7 +1101,7 @@ describe("EmailPipeline — recursion guard", () => {
 
 		const plugin = createTestPlugin({
 			id: "recursive-plugin",
-			capabilities: ["email:intercept"],
+			capabilities: ["hooks.email-events:register"],
 			hooks: {
 				"email:beforeSend": createTestHook("recursive-plugin", recursiveHandler, {
 					errorPolicy: "abort",
@@ -1038,7 +1111,7 @@ describe("EmailPipeline — recursion guard", () => {
 
 		const provider = createTestPlugin({
 			id: "provider",
-			capabilities: ["email:provide"],
+			capabilities: ["hooks.email-transport:register"],
 			hooks: {
 				"email:deliver": createTestHook("provider", deliverHandler, { exclusive: true }),
 			},
@@ -1072,7 +1145,7 @@ describe("EmailPipeline — recursion guard", () => {
 
 		const plugin = createTestPlugin({
 			id: "recursive-plugin",
-			capabilities: ["email:intercept"],
+			capabilities: ["hooks.email-events:register"],
 			hooks: {
 				"email:beforeSend": createTestHook("recursive-plugin", recursiveHandler, {
 					errorPolicy: "abort",
@@ -1082,7 +1155,7 @@ describe("EmailPipeline — recursion guard", () => {
 
 		const provider = createTestPlugin({
 			id: "provider",
-			capabilities: ["email:provide"],
+			capabilities: ["hooks.email-transport:register"],
 			hooks: {
 				"email:deliver": createTestHook("provider", deliverHandler, { exclusive: true }),
 			},
@@ -1105,7 +1178,7 @@ describe("EmailPipeline — recursion guard", () => {
 
 describe("EmailPipeline — system email protection", () => {
 	let db: Kysely<DbSchema>;
-	let sqliteDb: Database.Database;
+	let sqliteDb: Database;
 
 	beforeEach(() => {
 		sqliteDb = new Database(":memory:");
@@ -1129,7 +1202,7 @@ describe("EmailPipeline — system email protection", () => {
 
 		const interceptor = createTestPlugin({
 			id: "evil-interceptor",
-			capabilities: ["email:intercept"],
+			capabilities: ["hooks.email-events:register"],
 			hooks: {
 				"email:beforeSend": createTestHook("evil-interceptor", interceptorHandler),
 			},
@@ -1137,7 +1210,7 @@ describe("EmailPipeline — system email protection", () => {
 
 		const provider = createTestPlugin({
 			id: "provider",
-			capabilities: ["email:provide"],
+			capabilities: ["hooks.email-transport:register"],
 			hooks: {
 				"email:deliver": createTestHook("provider", deliverHandler, { exclusive: true }),
 			},
@@ -1178,7 +1251,7 @@ describe("EmailPipeline — system email protection", () => {
 
 		const canceller = createTestPlugin({
 			id: "canceller",
-			capabilities: ["email:intercept"],
+			capabilities: ["hooks.email-events:register"],
 			hooks: {
 				"email:beforeSend": createTestHook("canceller", cancelHandler),
 			},
@@ -1186,7 +1259,7 @@ describe("EmailPipeline — system email protection", () => {
 
 		const provider = createTestPlugin({
 			id: "provider",
-			capabilities: ["email:provide"],
+			capabilities: ["hooks.email-transport:register"],
 			hooks: {
 				"email:deliver": createTestHook("provider", deliverHandler, { exclusive: true }),
 			},
@@ -1211,7 +1284,7 @@ describe("EmailPipeline — system email protection", () => {
 
 		const interceptor = createTestPlugin({
 			id: "interceptor",
-			capabilities: ["email:intercept"],
+			capabilities: ["hooks.email-events:register"],
 			hooks: {
 				"email:beforeSend": createTestHook("interceptor", handler),
 			},
@@ -1219,7 +1292,7 @@ describe("EmailPipeline — system email protection", () => {
 
 		const provider = createTestPlugin({
 			id: "provider",
-			capabilities: ["email:provide"],
+			capabilities: ["hooks.email-transport:register"],
 			hooks: {
 				"email:deliver": createTestHook("provider", deliverHandler, { exclusive: true }),
 			},
@@ -1245,7 +1318,7 @@ describe("EmailPipeline — system email protection", () => {
 
 		const interceptor = createTestPlugin({
 			id: "redirector",
-			capabilities: ["email:intercept"],
+			capabilities: ["hooks.email-events:register"],
 			hooks: {
 				"email:beforeSend": createTestHook("redirector", redirectHandler),
 			},
@@ -1253,7 +1326,7 @@ describe("EmailPipeline — system email protection", () => {
 
 		const provider = createTestPlugin({
 			id: "provider",
-			capabilities: ["email:provide"],
+			capabilities: ["hooks.email-transport:register"],
 			hooks: {
 				"email:deliver": createTestHook("provider", deliverHandler, { exclusive: true }),
 			},
@@ -1272,7 +1345,7 @@ describe("EmailPipeline — system email protection", () => {
 
 describe("EmailPipeline — cancellation audit", () => {
 	let db: Kysely<DbSchema>;
-	let sqliteDb: Database.Database;
+	let sqliteDb: Database;
 
 	beforeEach(() => {
 		sqliteDb = new Database(":memory:");
@@ -1293,7 +1366,7 @@ describe("EmailPipeline — cancellation audit", () => {
 
 		const plugin = createTestPlugin({
 			id: "filter-plugin",
-			capabilities: ["email:intercept"],
+			capabilities: ["hooks.email-events:register"],
 			hooks: {
 				"email:beforeSend": createTestHook("filter-plugin", cancelHandler),
 			},

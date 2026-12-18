@@ -10,6 +10,7 @@ import { requirePerm } from "#api/authorize.js";
 import { apiError, apiSuccess, handleError } from "#api/error.js";
 import { isParseError, parseBody } from "#api/parse.js";
 import { searchEnableBody } from "#api/schemas.js";
+import { requireSearchSupport } from "#api/search.js";
 import { FTSManager } from "#search/index.js";
 
 export const prerender = false;
@@ -21,6 +22,7 @@ export const prerender = false;
  * - collection: Collection slug (required)
  * - enabled: boolean (required)
  * - weights: Optional field weights for ranking
+ * - tokenize: Optional FTS5 tokenizer configuration
  */
 export const POST: APIRoute = async ({ request, locals }) => {
 	const { emdash, user } = locals;
@@ -35,12 +37,18 @@ export const POST: APIRoute = async ({ request, locals }) => {
 	const body = await parseBody(request, searchEnableBody);
 	if (isParseError(body)) return body;
 
+	const unavailable = requireSearchSupport(emdash.db);
+	if (unavailable) return unavailable;
+
 	const ftsManager = new FTSManager(emdash.db);
 
 	try {
 		if (body.enabled) {
 			// Enable search - creates FTS table, triggers, and populates index
-			await ftsManager.enableSearch(body.collection, { weights: body.weights });
+			await ftsManager.enableSearch(body.collection, {
+				weights: body.weights,
+				tokenize: body.tokenize,
+			});
 
 			const stats = await ftsManager.getIndexStats(body.collection);
 

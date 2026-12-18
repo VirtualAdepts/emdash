@@ -12,21 +12,43 @@
  */
 
 import { env, exports } from "cloudflare:workers";
-import type {
-	SandboxRunner,
-	SandboxedPlugin,
-	SandboxEmailSendCallback,
-	SandboxOptions,
-	SandboxRunnerFactory,
-	SerializedRequest,
-	PluginManifest,
+import {
+	createSandboxRouteError,
+	getSandboxRouteErrorEnvelope,
+	getI18nConfig,
+	normalizePluginCapabilities,
+	type SandboxRunner,
+	type SandboxedPluginInstance,
+	type SandboxInvocationOptions,
+	type SandboxEmailSendCallback,
+	type SandboxCommentModerateCallback,
+	type SandboxContentCreateCallback,
+	type ContentActionCallbacks,
+	type DatabaseDescriptor,
+	type SandboxOptions,
+	type SandboxRunnerFactory,
+	type SerializedRequest,
+	type PluginManifest,
+	type SettingField,
+	type I18nConfig,
 } from "emdash";
 
-import { setEmailSendCallback } from "./bridge.js";
+import {
+	setCommentModerateCallback,
+	setContentCreateCallback,
+	beginContentActionCallbacks,
+	setContentActionsCallback,
+	flushContentActionCallbacks,
+	setCronNowCallback,
+	setCronRescheduleCallback,
+	setEmailSendCallback,
+	setMediaStorageCallback,
+	setTaxonomyWriteCallback,
+	setHttpFetchCallback,
+} from "./bridge.js";
+import { PluginRuntimeBridge } from "./runtime-bridge.js";
 import type { WorkerLoader, WorkerStub, PluginBridgeBinding, WorkerLoaderLimits } from "./types.js";
 import { generatePluginWrapper } from "./wrapper.js";
-
-const EMDASH_SHIM = "export const definePlugin = (d) => d;\n";
 
 /**
  * Default resource limits for sandboxed plugins.
@@ -40,23 +62,41 @@ const EMDASH_SHIM = "export const definePlugin = (d) => d;\n";
 const DEFAULT_LIMITS = {
 	cpuMs: 50,
 	memoryMb: 128,
-	subrequests: 10,
+	subrequests: 30,
 	wallTimeMs: 30_000,
 } as const;
 
 export interface PluginBridgeProps {
 	pluginId: string;
 	pluginVersion: string;
+	database?: DatabaseDescriptor;
 	capabilities: string[];
 	allowedHosts: string[];
 	storageCollections: string[];
+	contentCreateRuntimeId?: string;
+	contentActionsRuntimeId?: string;
+	taxonomyWriteRuntimeId?: string;
+	i18nConfig?: I18nConfig | null;
+	siteInfo?: {
+		name: string;
+		url: string;
+		locale: string;
+		trailingSlash?: "always" | "never" | "ignore";
+	};
+	httpFetchKey?: string;
+	mediaStorageKey?: string;
+	storageConfig?: Record<
+		string,
+		{ indexes?: Array<string | string[]>; uniqueIndexes?: Array<string | string[]> }
+	>;
+	settingsSchema?: Record<string, SettingField>;
 }
 
 /**
  * Get the Worker Loader binding from env
  */
 function getLoader(): WorkerLoader | null {
-	// eslint-disable-next-line typescript-eslint(no-unsafe-type-assertion) -- Worker Loader binding accessed from untyped env object
+	// eslint-disable-next-line typescript/no-unsafe-type-assertion -- Worker Loader binding accessed from untyped env object
 	return (env as Record<string, unknown>).LOADER as WorkerLoader | null;
 }
 
@@ -64,7 +104,7 @@ function getLoader(): WorkerLoader | null {
  * Get the PluginBridge from exports (loopback binding)
  */
 function getPluginBridge(): ((opts: { props: PluginBridgeProps }) => PluginBridgeBinding) | null {
-	// eslint-disable-next-line typescript-eslint(no-unsafe-type-assertion) -- PluginBridge accessed from untyped cloudflare:workers exports
+	// eslint-disable-next-line typescript/no-unsafe-type-assertion -- PluginBridge accessed from untyped cloudflare:workers exports
 	return (exports as Record<string, unknown>).PluginBridge as
 		| ((opts: { props: PluginBridgeProps }) => PluginBridgeBinding)
 		| null;
@@ -99,15 +139,42 @@ export class CloudflareSandboxRunner implements SandboxRunner {
 	private plugins = new Map<string, CloudflareSandboxedPlugin>();
 	private options: SandboxOptions;
 	private resolvedLimits: ResolvedLimits;
-	private siteInfo?: { name: string; url: string; locale: string };
+	private contentCreate: SandboxContentCreateCallback | null = null;
+	private contentActions: ContentActionCallbacks | null;
+	private commentModerate: SandboxCommentModerateCallback | null;
+	private readonly contentCreateRuntimeId = crypto.randomUUID();
+	private readonly contentActionsRuntimeId = crypto.randomUUID();
+	private readonly taxonomyWriteRuntimeId = crypto.randomUUID();
+	private siteInfo?: {
+		name: string;
+		url: string;
+		locale: string;
+		trailingSlash?: "always" | "never" | "ignore";
+	};
+	private httpFetchKey?: string;
+	private mediaStorageKey?: string;
 
 	constructor(options: SandboxOptions) {
 		this.options = options;
+		this.contentActions = options.contentActions ?? null;
+		this.commentModerate = options.commentModerate ?? null;
 		this.resolvedLimits = resolveLimits(options.limits);
 		this.siteInfo = options.siteInfo;
+		if (options.httpFetch) {
+			this.httpFetchKey = crypto.randomUUID();
+			setHttpFetchCallback(this.httpFetchKey, options.httpFetch);
+		}
 
 		// Wire email send callback if provided at construction time
 		setEmailSendCallback(options.emailSend ?? null);
+		setContentActionsCallback(this.contentActionsRuntimeId, options.contentActions ?? null);
+		setCronNowCallback(options.now ?? null);
+		if (options.mediaStorage) {
+			this.mediaStorageKey = crypto.randomUUID();
+			setMediaStorageCallback(this.mediaStorageKey, options.mediaStorage);
+		}
+		setCommentModerateCallback(options.commentModerate ?? null);
+		setTaxonomyWriteCallback(this.taxonomyWriteRuntimeId, options.taxonomyWrite ?? null);
 	}
 
 	/**
@@ -119,11 +186,44 @@ export class CloudflareSandboxRunner implements SandboxRunner {
 		setEmailSendCallback(callback);
 	}
 
+	setCommentModerate(callback: SandboxCommentModerateCallback | null): void {
+		this.commentModerate = callback;
+		setCommentModerateCallback(callback);
+	}
+
+	setContentCreate(callback: SandboxContentCreateCallback | null): void {
+		this.contentCreate = callback;
+		setContentCreateCallback(this.contentCreateRuntimeId, callback);
+	}
+
+	setContentActions(callback: ContentActionCallbacks | null): void {
+		this.contentActions = callback;
+		setContentActionsCallback(this.contentActionsRuntimeId, callback);
+	}
+
+	setCronReschedule(callback: (() => void) | null): void {
+		setCronRescheduleCallback(callback);
+	}
+
 	/**
 	 * Check if Worker Loader is available.
 	 */
 	isAvailable(): boolean {
 		return !!getLoader() && !!getPluginBridge();
+	}
+
+	unavailableReason(): string {
+		const missing: string[] = [];
+		if (!getLoader()) missing.push("the worker has no worker_loaders binding named LOADER");
+		if (!getPluginBridge()) missing.push("the worker entrypoint does not export PluginBridge");
+		return missing.join(", and ");
+	}
+
+	/**
+	 * Worker Loader runs in-process, always healthy if available.
+	 */
+	isHealthy(): boolean {
+		return this.isAvailable();
 	}
 
 	/**
@@ -132,7 +232,13 @@ export class CloudflareSandboxRunner implements SandboxRunner {
 	 * @param manifest - Plugin manifest with capabilities and storage declarations
 	 * @param code - The bundled plugin JavaScript code
 	 */
-	async load(manifest: PluginManifest, code: string): Promise<SandboxedPlugin> {
+	async load(manifest: PluginManifest, code: string): Promise<SandboxedPluginInstance> {
+		if (this.httpFetchKey && this.options.httpFetch) {
+			setHttpFetchCallback(this.httpFetchKey, this.options.httpFetch);
+		}
+		if (this.mediaStorageKey && this.options.mediaStorage) {
+			setMediaStorageCallback(this.mediaStorageKey, this.options.mediaStorage);
+		}
 		const pluginId = `${manifest.id}:${manifest.version}`;
 
 		// Return cached plugin if available
@@ -161,6 +267,30 @@ export class CloudflareSandboxRunner implements SandboxRunner {
 			pluginBridge,
 			this.resolvedLimits,
 			this.siteInfo,
+			this.options.isolateKey,
+			this.contentCreateRuntimeId,
+			this.contentActionsRuntimeId,
+			this.taxonomyWriteRuntimeId,
+			this.httpFetchKey,
+			this.mediaStorageKey,
+			this.options.database,
+			// RPC parameters retain the originating isolate; loopback props only carry data.
+			(invocationId) =>
+				new PluginRuntimeBridge(
+					manifest.id,
+					normalizePluginCapabilities(manifest.capabilities || []),
+					invocationId,
+					env,
+					{
+						database: this.options.database,
+						contentCreate: this.contentCreate,
+						beforeContentWrite: this.options.beforeContentWrite,
+						contentActions: this.contentActions,
+						taxonomyWrite: this.options.taxonomyWrite,
+						commentModerate: this.commentModerate,
+						i18nConfig: getI18nConfig(),
+					},
+				),
 		);
 
 		this.plugins.set(pluginId, plugin);
@@ -175,6 +305,11 @@ export class CloudflareSandboxRunner implements SandboxRunner {
 			await plugin.terminate();
 		}
 		this.plugins.clear();
+		setContentCreateCallback(this.contentCreateRuntimeId, null);
+		setContentActionsCallback(this.contentActionsRuntimeId, null);
+		setTaxonomyWriteCallback(this.taxonomyWriteRuntimeId, null);
+		if (this.httpFetchKey) setHttpFetchCallback(this.httpFetchKey, null);
+		if (this.mediaStorageKey) setMediaStorageCallback(this.mediaStorageKey, null);
 	}
 }
 
@@ -185,7 +320,7 @@ export class CloudflareSandboxRunner implements SandboxRunner {
  * We must create fresh stubs for each invocation to avoid I/O isolation errors:
  * "Cannot perform I/O on behalf of a different request"
  */
-class CloudflareSandboxedPlugin implements SandboxedPlugin {
+class CloudflareSandboxedPlugin implements SandboxedPluginInstance {
 	readonly id: string;
 	readonly manifest: PluginManifest;
 	private loader: WorkerLoader;
@@ -193,7 +328,13 @@ class CloudflareSandboxedPlugin implements SandboxedPlugin {
 	private code: string;
 	private wrapperCode: string | null = null;
 	private limits: ResolvedLimits;
-	private siteInfo?: { name: string; url: string; locale: string };
+	private siteInfo?: {
+		name: string;
+		url: string;
+		locale: string;
+		trailingSlash?: "always" | "never" | "ignore";
+	};
+	private workerName: string;
 
 	constructor(
 		manifest: PluginManifest,
@@ -201,9 +342,23 @@ class CloudflareSandboxedPlugin implements SandboxedPlugin {
 		loader: WorkerLoader,
 		createBridge: (opts: { props: PluginBridgeProps }) => PluginBridgeBinding,
 		limits: ResolvedLimits,
-		siteInfo?: { name: string; url: string; locale: string },
+		siteInfo?: {
+			name: string;
+			url: string;
+			locale: string;
+			trailingSlash?: "always" | "never" | "ignore";
+		},
+		isolateKey?: string,
+		private contentCreateRuntimeId?: string,
+		private contentActionsRuntimeId?: string,
+		private taxonomyWriteRuntimeId?: string,
+		private readonly httpFetchKey?: string,
+		private readonly mediaStorageKey?: string,
+		private readonly database?: DatabaseDescriptor,
+		private readonly createRuntimeBridge?: (invocationId: string) => PluginRuntimeBridge,
 	) {
 		this.id = `${manifest.id}:${manifest.version}`;
+		this.workerName = isolateKey ? `${this.id}:${isolateKey}` : this.id;
 		this.manifest = manifest;
 		this.code = code;
 		this.loader = loader;
@@ -230,14 +385,26 @@ class CloudflareSandboxedPlugin implements SandboxedPlugin {
 			});
 		}
 
-		// Create fresh bridge binding for THIS request
+		// Create fresh bridge binding for THIS request.
+		//
+		const capabilities = normalizePluginCapabilities(this.manifest.capabilities || []);
 		const bridgeBinding = this.createBridge({
 			props: {
 				pluginId: this.manifest.id,
 				pluginVersion: this.manifest.version || "0.0.0",
-				capabilities: this.manifest.capabilities || [],
+				database: this.database,
+				capabilities,
 				allowedHosts: this.manifest.allowedHosts || [],
 				storageCollections: Object.keys(this.manifest.storage || {}),
+				contentCreateRuntimeId: this.contentCreateRuntimeId,
+				contentActionsRuntimeId: this.contentActionsRuntimeId,
+				taxonomyWriteRuntimeId: this.taxonomyWriteRuntimeId,
+				i18nConfig: getI18nConfig(),
+				siteInfo: this.siteInfo,
+				storageConfig: this.manifest.storage,
+				settingsSchema: this.manifest.admin?.settingsSchema,
+				httpFetchKey: this.httpFetchKey,
+				mediaStorageKey: this.mediaStorageKey,
 			},
 		});
 
@@ -249,13 +416,12 @@ class CloudflareSandboxedPlugin implements SandboxedPlugin {
 
 		// Get a fresh stub with the new bridge binding.
 		// Worker Loader caches the isolate but the stub/bindings are per-call.
-		return this.loader.get(this.id, () => ({
+		return this.loader.get(this.workerName, () => ({
 			compatibilityDate: "2026-04-01",
 			mainModule: "plugin.js",
 			modules: {
 				"plugin.js": { js: this.wrapperCode! },
 				"sandbox-plugin.js": { js: this.code },
-				emdash: { js: EMDASH_SHIM },
 			},
 			// Block direct network access - plugins must use ctx.http via bridge
 			globalOutbound: null,
@@ -279,12 +445,22 @@ class CloudflareSandboxedPlugin implements SandboxedPlugin {
 	 * Loader doesn't expose a wall-time limit — a plugin could stall
 	 * indefinitely waiting on network I/O.
 	 */
-	private async withWallTimeLimit<T>(operation: string, fn: () => Promise<T>): Promise<T> {
+	private async withWallTimeLimit<T>(
+		operation: string,
+		invocationId: string,
+		invocation: Promise<T>,
+	): Promise<T> {
 		const wallTimeMs = this.limits.wallTimeMs;
 		let timer: ReturnType<typeof setTimeout> | undefined;
 
 		const timeout = new Promise<never>((_, reject) => {
 			timer = setTimeout(() => {
+				void flushContentActionCallbacks(
+					this.contentActionsRuntimeId ?? "",
+					this.manifest.id,
+					invocationId,
+					false,
+				);
 				reject(
 					new Error(
 						`Plugin ${this.manifest.id} exceeded wall-time limit of ${wallTimeMs}ms during ${operation}`,
@@ -294,7 +470,23 @@ class CloudflareSandboxedPlugin implements SandboxedPlugin {
 		});
 
 		try {
-			return await Promise.race([fn(), timeout]);
+			void invocation.then(
+				() =>
+					flushContentActionCallbacks(
+						this.contentActionsRuntimeId ?? "",
+						this.manifest.id,
+						invocationId,
+						true,
+					),
+				() =>
+					flushContentActionCallbacks(
+						this.contentActionsRuntimeId ?? "",
+						this.manifest.id,
+						invocationId,
+						true,
+					),
+			);
+			return await Promise.race([invocation, timeout]);
 		} finally {
 			if (timer !== undefined) clearTimeout(timer);
 		}
@@ -307,11 +499,25 @@ class CloudflareSandboxedPlugin implements SandboxedPlugin {
 	 * Wall-time is enforced here.
 	 */
 	async invokeHook(hookName: string, event: unknown): Promise<unknown> {
-		return this.withWallTimeLimit(`hook:${hookName}`, () => {
+		const invocationId = crypto.randomUUID();
+		beginContentActionCallbacks(
+			this.contentActionsRuntimeId ?? "",
+			this.manifest.id,
+			invocationId,
+			undefined,
+			hookName,
+		);
+		const invocation = Promise.resolve().then(() => {
 			const worker = this.createWorker();
 			const entrypoint = worker.getEntrypoint<PluginEntrypoint>("default");
-			return entrypoint.invokeHook(hookName, event);
+			return entrypoint.invokeHook(
+				hookName,
+				event,
+				invocationId,
+				this.createRuntimeBridge?.(invocationId),
+			);
 		});
+		return this.withWallTimeLimit(`hook:${hookName}`, invocationId, invocation);
 	}
 
 	/**
@@ -324,12 +530,30 @@ class CloudflareSandboxedPlugin implements SandboxedPlugin {
 		routeName: string,
 		input: unknown,
 		request: SerializedRequest,
+		options?: SandboxInvocationOptions,
 	): Promise<unknown> {
-		return this.withWallTimeLimit(`route:${routeName}`, () => {
+		const invocationId = crypto.randomUUID();
+		beginContentActionCallbacks(
+			this.contentActionsRuntimeId ?? "",
+			this.manifest.id,
+			invocationId,
+			options?.invalidateContentCache,
+		);
+		const invocation = (async () => {
 			const worker = this.createWorker();
 			const entrypoint = worker.getEntrypoint<PluginEntrypoint>("default");
-			return entrypoint.invokeRoute(routeName, input, request);
-		});
+			const routeResult = await entrypoint.invokeRoute(
+				routeName,
+				input,
+				request,
+				invocationId,
+				this.createRuntimeBridge?.(invocationId),
+			);
+			const envelope = getSandboxRouteErrorEnvelope(routeResult);
+			if (envelope) throw createSandboxRouteError(envelope.error.code);
+			return routeResult;
+		})();
+		return this.withWallTimeLimit(`route:${routeName}`, invocationId, invocation);
 	}
 
 	/**
@@ -345,8 +569,19 @@ class CloudflareSandboxedPlugin implements SandboxedPlugin {
  * The RPC interface exposed by the plugin wrapper.
  */
 interface PluginEntrypoint {
-	invokeHook(hookName: string, event: unknown): Promise<unknown>;
-	invokeRoute(routeName: string, input: unknown, request: SerializedRequest): Promise<unknown>;
+	invokeHook(
+		hookName: string,
+		event: unknown,
+		invocationId: string,
+		runtimeBridge?: PluginRuntimeBridge,
+	): Promise<unknown>;
+	invokeRoute(
+		routeName: string,
+		input: unknown,
+		request: SerializedRequest,
+		invocationId: string,
+		runtimeBridge?: PluginRuntimeBridge,
+	): Promise<unknown>;
 }
 
 /**

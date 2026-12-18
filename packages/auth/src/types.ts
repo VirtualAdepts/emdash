@@ -111,7 +111,8 @@ export type DeviceType = "singleDevice" | "multiDevice";
 export interface Credential {
 	id: string; // Base64url credential ID
 	userId: string;
-	publicKey: Uint8Array; // COSE public key
+	publicKey: Uint8Array; // Encoded public key (SEC1 for ECDSA, PKIX for RSA)
+	algorithm: number; // COSE algorithm identifier (e.g., -7 for ES256, -257 for RS256)
 	counter: number;
 	deviceType: DeviceType;
 	backedUp: boolean;
@@ -125,6 +126,7 @@ export interface NewCredential {
 	id: string;
 	userId: string;
 	publicKey: Uint8Array;
+	algorithm: number;
 	counter: number;
 	deviceType: DeviceType;
 	backedUp: boolean;
@@ -263,6 +265,12 @@ export interface AuthAdapter {
 	getUserByEmail(email: string): Promise<User | null>;
 	createUser(user: NewUser): Promise<User>;
 	updateUser(id: string, data: UpdateUser): Promise<void>;
+	/**
+	 * Mark the user's address verified only if it still equals `email`
+	 * (case-insensitive), in a single write. Resolves to whether a row was
+	 * updated. When omitted, EmDash falls back to `updateUser()`.
+	 */
+	markEmailVerified?(id: string, email: string): Promise<boolean>;
 	deleteUser(id: string): Promise<void>;
 	countUsers(): Promise<number>;
 
@@ -288,6 +296,8 @@ export interface AuthAdapter {
 	// Auth Tokens
 	createToken(token: NewAuthToken): Promise<void>;
 	getToken(hash: string, type: TokenType): Promise<AuthToken | null>;
+	/** Atomically deletes and returns the token; concurrent callers must not both receive it. */
+	consumeToken(hash: string, type: TokenType): Promise<AuthToken | null>;
 	deleteToken(hash: string): Promise<void>;
 	deleteExpiredTokens(): Promise<void>;
 

@@ -1,13 +1,97 @@
-import type { Kysely } from "kysely";
+import type {
+	Kysely,
+	KyselyPlugin,
+	PluginTransformQueryArgs,
+	PluginTransformResultArgs,
+	QueryResult,
+	RootOperationNode,
+	UnknownRow,
+} from "kysely";
+import { sql } from "kysely";
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 
 import { createDatabase } from "../../../src/database/connection.js";
+import { createRecorder } from "../../../src/database/instrumentation.js";
 import {
+	isLatestMigrationApplied,
 	runMigrations,
+	getExactMigrationStatus,
 	getMigrationStatus,
 	MIGRATION_COUNT,
+	MIGRATION_NAMES,
 } from "../../../src/database/migrations/runner.js";
 import type { Database } from "../../../src/database/types.js";
+import { runWithContext } from "../../../src/request-context.js";
+import {
+	createForDialect,
+	describeEachDialect,
+	runMigrationsForDialect,
+	setupTestDatabaseWithCollections,
+	teardownForDialect,
+	type DialectTestContext,
+} from "../../utils/test-db.js";
+
+class QueryCountingPlugin implements KyselyPlugin {
+	count = 0;
+
+	transformQuery(args: PluginTransformQueryArgs): RootOperationNode {
+		this.count += 1;
+		return args.node;
+	}
+
+	transformResult(args: PluginTransformResultArgs): Promise<QueryResult<UnknownRow>> {
+		return Promise.resolve(args.result);
+	}
+}
+
+describeEachDialect("Latest migration marker", (dialect) => {
+	let ctx: DialectTestContext | undefined;
+
+	beforeEach(async () => {
+		ctx = await createForDialect(dialect);
+	});
+
+	afterEach(async () => {
+		await teardownForDialect(ctx);
+		ctx = undefined;
+	});
+
+	function migrationTable() {
+		return ctx?.pgCtx
+			? sql`${sql.ref(ctx.pgCtx.schemaName)}.${sql.ref("_emdash_migrations")}`
+			: sql.ref("_emdash_migrations");
+	}
+
+	it("returns null for a missing migration table", async () => {
+		expect(await isLatestMigrationApplied(ctx!.db)).toBeNull();
+	});
+
+	it("returns false for a partial migration prefix", async () => {
+		await runMigrationsForDialect(ctx!);
+		const latest = MIGRATION_NAMES.at(-1)!;
+		await ctx!.db.deleteFrom("_emdash_migrations").where("name", "=", latest).execute();
+		expect(await isLatestMigrationApplied(ctx!.db)).toBe(false);
+	});
+
+	it("returns true for current and newer migration history", async () => {
+		await runMigrationsForDialect(ctx!);
+		expect(await isLatestMigrationApplied(ctx!.db)).toBe(true);
+		await sql`
+			INSERT INTO ${migrationTable()} (name, timestamp)
+			VALUES ('999_future_build', ${new Date().toISOString()})
+		`.execute(ctx!.db);
+		expect(await isLatestMigrationApplied(ctx!.db)).toBe(true);
+	});
+
+	it("rethrows errors other than a missing table", async () => {
+		await sql`
+			CREATE TABLE ${migrationTable()} (timestamp TEXT NOT NULL)
+		`.execute(ctx!.db);
+		await expect(isLatestMigrationApplied(ctx!.db)).rejects.toThrow(
+			/no such column|column .*name/i,
+		);
+	});
+});
 
 describe("Database Migrations (Integration)", () => {
 	let db: Kysely<Database>;
@@ -44,6 +128,16 @@ describe("Database Migrations (Integration)", () => {
 			"_emdash_sections",
 			"_emdash_bylines",
 			"_emdash_content_bylines",
+			"_emdash_byline_fields",
+			"_emdash_byline_field_values",
+			"_emdash_byline_field_group_values",
+			"_emdash_media_usage_sources",
+			"_emdash_media_usage",
+			"_emdash_media_usage_cleanup",
+			"_emdash_media_usage_generation_writes",
+			"_emdash_media_usage_cleanup_fence",
+			"_emdash_media_usage_index_status",
+			"_emdash_media_usage_collection_deletions",
 		];
 
 		for (const table of tables) {
@@ -106,6 +200,44 @@ describe("Database Migrations (Integration)", () => {
 		expect(migrations).toHaveLength(MIGRATION_COUNT);
 	});
 
+	it("uses one bounded history lookup on the already-migrated path", async () => {
+		await runMigrations(db);
+		const recorder = createRecorder("migrations", "GET", "cold");
+		await expect(
+			runWithContext({ editMode: false, queryRecorder: recorder }, () => runMigrations(db)),
+		).resolves.toEqual({ applied: [] });
+		expect(recorder.events).toHaveLength(1);
+		expect(recorder.events[0].sql).not.toMatch(/count\s*\(/i);
+		expect(recorder.events[0].sql).toMatch(/where\s+name\s*=\s*\?/i);
+		expect(recorder.events[0].params).toEqual([MIGRATION_NAMES.at(-1)]);
+	});
+
+	it("should re-run trailing migrations when schema changes were partially applied", async () => {
+		await db.destroy();
+		db = await setupTestDatabaseWithCollections();
+
+		// Kysely requires the retained migration records to form a contiguous prefix.
+		//
+		// The window starts after 043: migration 083 restructures the table 043
+		// creates, so replaying 043 against a database that has already reached 083
+		// would try to index `locale` and `translation_group`, which 083 removes.
+		// Migrations are forward-only — 043 is shipped history and is not edited to
+		// accommodate a later one — and the window has to stay contiguous, so
+		// excluding 043 also excludes everything before it.
+		const start = MIGRATION_NAMES.indexOf("044_comment_reactions");
+		expect(start).toBeGreaterThanOrEqual(0);
+		const trailing = MIGRATION_NAMES.slice(start);
+
+		await db.deleteFrom("_emdash_migrations").where("name", "in", trailing).execute();
+
+		const { applied } = await runMigrations(db);
+
+		for (const name of trailing) expect(applied).toContain(name);
+
+		const migrations = await db.selectFrom("_emdash_migrations").selectAll().execute();
+		expect(migrations).toHaveLength(MIGRATION_COUNT);
+	});
+
 	it("should report correct migration status", async () => {
 		const statusBefore = await getMigrationStatus(db);
 		expect(statusBefore.pending).toContain("001_initial");
@@ -120,6 +252,92 @@ describe("Database Migrations (Integration)", () => {
 		expect(statusAfter.pending).toHaveLength(0);
 	});
 
+	describe("exact migration status", () => {
+		it("registers each migration under a unique increasing sequence number", () => {
+			const sequence = MIGRATION_NAMES.map((name) => Number(name.slice(0, 3)));
+
+			expect(MIGRATION_NAMES).toEqual(MIGRATION_NAMES.toSorted());
+			expect(sequence.every(Number.isInteger)).toBe(true);
+			expect(new Set(sequence)).toHaveLength(sequence.length);
+			expect(sequence).toEqual(sequence.toSorted((left, right) => left - right));
+		});
+
+		it("exports the registered migration names in execution order", async () => {
+			await runMigrations(db);
+			const rows = await db
+				.selectFrom("_emdash_migrations")
+				.select("name")
+				.orderBy("timestamp")
+				.execute();
+
+			expect(MIGRATION_NAMES).toEqual(rows.map((row) => row.name));
+			expect(MIGRATION_NAMES).toHaveLength(MIGRATION_COUNT);
+			expect(Object.isFrozen(MIGRATION_NAMES)).toBe(true);
+		});
+
+		it("reports every registered migration as pending for a fresh database", async () => {
+			const counter = new QueryCountingPlugin();
+
+			await expect(getExactMigrationStatus(db.withPlugin(counter))).resolves.toEqual({
+				knownApplied: [],
+				pending: MIGRATION_NAMES,
+				unknownApplied: [],
+			});
+			expect(counter.count).toBe(1);
+		});
+
+		it("recognizes a missing schema-qualified migration table", async () => {
+			await sql`ATTACH DATABASE ':memory:' AS migration_status`.execute(db);
+
+			await expect(
+				getExactMigrationStatus(db, { migrationTableSchema: "migration_status" }),
+			).resolves.toEqual({
+				knownApplied: [],
+				pending: MIGRATION_NAMES,
+				unknownApplied: [],
+			});
+		});
+
+		it("reports a current database with one migration-table query", async () => {
+			await runMigrations(db);
+			const counter = new QueryCountingPlugin();
+
+			await expect(getExactMigrationStatus(db.withPlugin(counter))).resolves.toEqual({
+				knownApplied: MIGRATION_NAMES,
+				pending: [],
+				unknownApplied: [],
+			});
+			expect(counter.count).toBe(1);
+		});
+
+		it("reports pending and unknown names in deterministic order", async () => {
+			await runMigrations(db);
+			const pending = [MIGRATION_NAMES[1]!, MIGRATION_NAMES.at(-2)!];
+			await db.deleteFrom("_emdash_migrations").where("name", "in", pending).execute();
+			await db
+				.insertInto("_emdash_migrations")
+				.values([
+					{ name: "999_future_z", timestamp: new Date().toISOString() },
+					{ name: "999_future_a", timestamp: new Date().toISOString() },
+				])
+				.execute();
+
+			const status = await getExactMigrationStatus(db);
+
+			expect(status.knownApplied).toEqual(
+				MIGRATION_NAMES.filter((name) => !pending.includes(name)),
+			);
+			expect(status.pending).toEqual(pending);
+			expect(status.unknownApplied).toEqual(["999_future_a", "999_future_z"]);
+		});
+
+		it("rethrows migration-table query errors other than a missing table", async () => {
+			await sql`CREATE TABLE _emdash_migrations (unexpected TEXT)`.execute(db);
+
+			await expect(getExactMigrationStatus(db)).rejects.toThrow(/no such column.*name/i);
+		});
+	});
+
 	it("should create schema registry tables", async () => {
 		await runMigrations(db);
 
@@ -132,6 +350,7 @@ describe("Database Migrations (Integration)", () => {
 				slug: "posts",
 				label: "Posts",
 				label_singular: "Post",
+				has_seo: 0,
 			})
 			.execute();
 
@@ -156,6 +375,7 @@ describe("Database Migrations (Integration)", () => {
 				id: "id1",
 				slug: "posts",
 				label: "Posts",
+				has_seo: 0,
 			})
 			.execute();
 
@@ -167,6 +387,7 @@ describe("Database Migrations (Integration)", () => {
 					id: "id2",
 					slug: "posts",
 					label: "Posts Again",
+					has_seo: 0,
 				})
 				.execute(),
 		).rejects.toThrow();
@@ -183,6 +404,7 @@ describe("Database Migrations (Integration)", () => {
 				id: collectionId,
 				slug: "posts",
 				label: "Posts",
+				has_seo: 0,
 			})
 			.execute();
 
@@ -299,6 +521,87 @@ describe("Database Migrations (Integration)", () => {
 			.executeTakeFirst();
 
 		expect(child?.parent_id).toBe(parentId);
+	});
+
+	it("should keep idx_taxonomies_parent after the full migration chain (regression for #1665)", async () => {
+		await runMigrations(db);
+
+		const indexes = await sql<{ name: string }>`
+			SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'taxonomies'
+		`.execute(db);
+		const names = new Set(indexes.rows.map((r) => r.name));
+
+		expect(names).toContain("idx_taxonomies_parent");
+	});
+
+	it("should keep idx_content_taxonomies_term after the full migration chain (regression for #1701)", async () => {
+		await runMigrations(db);
+
+		const indexes = await sql<{ name: string }>`
+			SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'content_taxonomies'
+		`.execute(db);
+		const names = new Set(indexes.rows.map((r) => r.name));
+
+		expect(names).toContain("idx_content_taxonomies_term");
+	});
+
+	it("should replace idx_taxonomies_name with composite idx_taxonomies_name_locale (#1723)", async () => {
+		await runMigrations(db);
+
+		const indexes = await sql<{ name: string }>`
+			SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'taxonomies'
+		`.execute(db);
+		const names = new Set(indexes.rows.map((r) => r.name));
+
+		// The composite (name, locale) index is added...
+		expect(names).toContain("idx_taxonomies_name_locale");
+		// ...and it supersedes the single-column name index (leftmost prefix
+		// covers every name-only lookup), so the redundant one is dropped.
+		expect(names).not.toContain("idx_taxonomies_name");
+	});
+
+	it("plans findByName(name, locale) through the composite index instead of scanning the locale (regression for #1723)", async () => {
+		await runMigrations(db);
+
+		// One taxonomy dominates the locale; a small facet shares it. Without the
+		// composite index the planner picks idx_taxonomies_locale and reads every
+		// term in the locale to filter `name` in memory — per facet fetched.
+		for (let i = 0; i < 40; i++) {
+			await db
+				.insertInto("taxonomies")
+				.values({
+					id: `tag-${i}`,
+					name: "tag",
+					slug: `tag-${i}`,
+					label: `Tag ${i}`,
+					locale: "en",
+				})
+				.execute();
+		}
+		for (let i = 0; i < 3; i++) {
+			await db
+				.insertInto("taxonomies")
+				.values({
+					id: `cat-${i}`,
+					name: "category",
+					slug: `cat-${i}`,
+					label: `Category ${i}`,
+					locale: "en",
+				})
+				.execute();
+		}
+
+		// Exact query shape emitted by TaxonomyRepository.findByName(name, { locale }).
+		const plan = await sql<{ detail: string }>`
+			EXPLAIN QUERY PLAN
+			SELECT * FROM "taxonomies"
+			WHERE "name" = ${"category"} AND "locale" = ${"en"}
+			ORDER BY "sort_order" ASC, "label" ASC, "id" ASC
+		`.execute(db);
+		const details = plan.rows.map((r) => r.detail).join("\n");
+
+		expect(details).toContain("idx_taxonomies_name_locale");
+		expect(details).not.toContain("idx_taxonomies_locale");
 	});
 
 	it("should create content_taxonomies junction table", async () => {

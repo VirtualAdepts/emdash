@@ -2,37 +2,32 @@
 
 This demo shows EmDash running on Cloudflare Workers with D1 database.
 
-Uses Astro 6 + `@astrojs/cloudflare` v13 which runs the real `workerd` runtime in development.
+Uses Astro 7 + `@astrojs/cloudflare` v15 which runs the real `workerd` runtime in development.
 
 ## Setup
 
-1. Create a D1 database:
-
-```bash
-pnpm db:create
-```
-
-2. Copy the database ID from the output and update `wrangler.jsonc`:
-
-```jsonc
-"d1_databases": [
-  {
-    "binding": "DB",
-    "database_name": "emdash-demo",
-    "database_id": "YOUR_DATABASE_ID_HERE"
-  }
-]
-```
-
-3. Start the dev server:
+1. Start the dev server:
 
 ```bash
 pnpm dev
 ```
 
-EmDash runs migrations automatically on first request — no manual migration step needed.
+EmDash runs migrations automatically on first request, so no manual migration or DB-create step is needed. `cf deploy` provisions the D1 database on first deploy.
 
-4. Open http://localhost:4321/\_emdash/admin
+2. Open http://localhost:4321/\_emdash/admin
+
+## Edge HTML cache (Workers Caching)
+
+This demo uses **native Workers Caching**:
+
+| Piece                | Where                                                              |
+| -------------------- | ------------------------------------------------------------------ |
+| Platform cache on    | `cloudflare.config.ts` → `cache: { enabled: true }`                |
+| Astro cache provider | `cacheCloudflare()` from `@astrojs/cloudflare/cache`               |
+| Public page TTLs     | `routeRules` in `astro.config.mjs`                                 |
+| Purge                | `cache.purge()` from `cloudflare:workers` (no zone ID / API token) |
+
+Object/query caching (`objectCache: kvCache({ binding: "CACHE" })`) is a separate layer and is optional.
 
 ## Preview
 
@@ -46,18 +41,13 @@ pnpm preview
 ## Deployment
 
 ```bash
-pnpm deploy
+pnpm run deploy
 ```
 
-This builds and deploys to Cloudflare Workers. EmDash handles migrations automatically on startup.
+This builds and deploys to Cloudflare Workers with `cf deploy --prebuilt`. EmDash handles migrations automatically on startup.
 
 ## Notes
 
-- `astro dev` now uses `workerd` (the real Workers runtime) - development matches production
-- `wrangler types` runs automatically before dev/build to generate TypeScript types for bindings
-- No `platformProxy` config needed - Astro 6 handles this automatically
-
-## TODO
-
-- [ ] R2 storage for media uploads
-- [ ] Auth integration (Cloudflare Access or custom)
+- `astro dev` uses `workerd` (the real Workers runtime), so development matches production
+- `@astrojs/cloudflare` generates binding types automatically into `.cloudflare/types/index.d.ts` during dev and build
+- No `platformProxy` config needed, as Astro handles this automatically

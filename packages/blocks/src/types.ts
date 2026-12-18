@@ -19,6 +19,31 @@ export interface ButtonElement {
 	confirm?: ConfirmDialog;
 }
 
+export type LinkTarget =
+	| { kind: "content"; collection: string; id: string; locale?: string }
+	| { kind: "plugin-page"; path: string }
+	| { kind: "plugin-settings" }
+	| { kind: "external"; url: string };
+
+/** Host-resolved navigation that never dispatches a block action. */
+export interface LinkElement {
+	type: "link";
+	label: string;
+	target: LinkTarget;
+	appearance?: "inline" | "primary" | "secondary";
+}
+
+export type NavigationElement = LinkElement;
+
+/** A button that opens a list of choices; picking one dispatches `action_id` with the item's value. */
+export interface MenuElement {
+	type: "menu";
+	action_id: string;
+	label: string;
+	items: Array<{ label: string; value: string }>;
+	style?: "primary" | "secondary";
+}
+
 export interface TextInputElement {
 	type: "text_input";
 	action_id: string;
@@ -96,6 +121,63 @@ export interface RadioElement {
 	initial_value?: string;
 }
 
+export type RepeaterSubField =
+	| TextInputElement
+	| NumberInputElement
+	| SelectElement
+	| ToggleElement
+	| MediaPickerElement;
+
+/**
+ * Array-of-objects field. Renders as a list of collapsible cards with inline
+ * add/remove and drag-and-drop reordering. Sub-fields are scalar Block Kit
+ * elements keyed by their `action_id`.
+ *
+ * Admin-authoring only: this element is rendered by the admin widget so plugin
+ * blocks can capture repeating data. The runtime block renderer
+ * (`renderElement`) deliberately returns `null` for `repeater` — repeater
+ * values are persisted on the parent block and consumed by the plugin's own
+ * runtime component, not re-rendered as a stand-alone block.
+ */
+export interface RepeaterElement {
+	type: "repeater";
+	action_id: string;
+	label: string;
+	/** Singular label used in the UI (e.g. "FAQ" → "Add FAQ"). */
+	item_label?: string;
+	fields: RepeaterSubField[];
+	min_items?: number;
+	max_items?: number;
+	/**
+	 * Default rows for the field. Note: the admin widget seeds new rows from
+	 * the sub-field types (empty string / `false`), not from `initial_value`;
+	 * plugins should populate persisted state via the form `values` payload
+	 * instead of relying on `initial_value` for pre-filled rows.
+	 */
+	initial_value?: Array<Record<string, unknown>>;
+}
+
+/**
+ * Picks an item from the media library (or uploads a new one). The stored value
+ * is the selected asset's URL string, so this element is value-compatible with a
+ * plain `text_input` — existing content continues to work after swapping.
+ */
+export interface MediaPickerElement {
+	type: "media_picker";
+	action_id: string;
+	label: string;
+	/** Mime-type prefix filter (e.g. "image/"). Defaults to "image/". */
+	mime_type_filter?: string;
+	initial_value?: string;
+	placeholder?: string;
+	/**
+	 * Action ID used to store a second image for dark color schemes. Setting this
+	 * enables the dark mode variant slot and stores the variant URL beside the
+	 * primary value under this key.
+	 */
+	dark_action_id?: string;
+}
+
 export type Element =
 	| ButtonElement
 	| TextInputElement
@@ -106,7 +188,11 @@ export type Element =
 	| CheckboxElement
 	| DateInputElement
 	| ComboboxElement
-	| RadioElement;
+	| RadioElement
+	| RepeaterElement
+	| MediaPickerElement;
+
+export type ActionElement = Element | NavigationElement | MenuElement;
 
 // ── Form Fields (elements + optional condition) ──────────────────────────────
 
@@ -134,7 +220,8 @@ export type FormField = (
 export interface TableColumn {
 	key: string;
 	label: string;
-	format?: "text" | "badge" | "relative_time" | "number" | "code";
+	/** `element`: each row holds a button, link, or menu element under this column's key. */
+	format?: "text" | "badge" | "relative_time" | "number" | "code" | "element";
 	sortable?: boolean;
 }
 
@@ -200,7 +287,7 @@ export interface HeaderBlock extends BlockBase {
 export interface SectionBlock extends BlockBase {
 	type: "section";
 	text: string;
-	accessory?: Element;
+	accessory?: ActionElement;
 }
 
 export interface DividerBlock extends BlockBase {
@@ -223,7 +310,7 @@ export interface TableBlock extends BlockBase {
 
 export interface ActionsBlock extends BlockBase {
 	type: "actions";
-	elements: Element[];
+	elements: ActionElement[];
 }
 
 export interface StatsBlock extends BlockBase {
@@ -281,6 +368,33 @@ export interface CodeBlock extends BlockBase {
 	language?: "ts" | "tsx" | "jsonc" | "bash" | "css";
 }
 
+export interface TabPanel {
+	label: string;
+	blocks: Block[];
+}
+
+export interface TabBlock extends BlockBase {
+	type: "tab";
+	panels: TabPanel[];
+	default_tab?: number;
+}
+
+export interface EmptyBlock extends BlockBase {
+	type: "empty";
+	title: string;
+	description?: string;
+	command_line?: string;
+	size?: "sm" | "base" | "lg";
+	actions?: ActionElement[];
+}
+
+export interface AccordionBlock extends BlockBase {
+	type: "accordion";
+	label: string;
+	blocks: Block[];
+	default_open?: boolean;
+}
+
 export type Block =
 	| HeaderBlock
 	| SectionBlock
@@ -296,7 +410,10 @@ export type Block =
 	| ChartBlock
 	| BannerBlock
 	| MeterBlock
-	| CodeBlock;
+	| CodeBlock
+	| TabBlock
+	| EmptyBlock
+	| AccordionBlock;
 
 // ── Interactions ─────────────────────────────────────────────────────────────
 
@@ -305,6 +422,8 @@ export interface BlockAction {
 	action_id: string;
 	block_id?: string;
 	value?: unknown;
+	/** Admin page or widget that originated the interaction. */
+	page?: string;
 }
 
 export interface FormSubmit {
@@ -312,6 +431,8 @@ export interface FormSubmit {
 	action_id: string;
 	block_id?: string;
 	values: Record<string, unknown>;
+	/** Admin page or widget that originated the interaction. */
+	page?: string;
 }
 
 export interface PageLoad {
@@ -319,11 +440,100 @@ export interface PageLoad {
 	page: string;
 }
 
+interface PluginUiContextBase {
+	locale: string;
+	direction: "ltr" | "rtl";
+	contentLocale?: string;
+}
+
+/** Context derived and attached by the EmDash host for Block Kit requests. */
+export type PluginUiContext = PluginUiContextBase &
+	(
+		| {
+				surface: "admin-page" | "dashboard-widget";
+				entry?: never;
+				extensionId?: never;
+		  }
+		| {
+				surface: "content-editor-panel" | "content-editor-action";
+				/** Saved entry identity resolved by the host for this invocation. */
+				entry: {
+					collection: string;
+					id: string;
+					locale: string | null;
+					version: number;
+				};
+				/** Manifest-declared panel or action selected by the host. */
+				extensionId: string;
+		  }
+	);
+
+export type LinkTargetResolver = (target: LinkTarget) => string | null;
+
 export type BlockInteraction = BlockAction | FormSubmit | PageLoad;
+
+export type ContentEditorPanelInteraction =
+	| { type: "panel_load" }
+	| (Omit<BlockAction, "page"> & { draft?: EditorDraftSnapshot })
+	| (Omit<FormSubmit, "page"> & { draft?: EditorDraftSnapshot });
+
+export interface ContentEditorActionInvocation {
+	type: "editor_action";
+	draft?: EditorDraftSnapshot;
+}
+
+export interface EditorDraftFieldDefinition {
+	slug: string;
+	label: string;
+	type: string;
+	required: boolean;
+	translatable: boolean;
+	validation?: Record<string, unknown>;
+	options?: unknown;
+}
+
+export interface EditorDraftSnapshot {
+	collection: string;
+	entryId: string;
+	locale: string | null;
+	baseRevision: string;
+	invocationId: string;
+	fields: Record<string, unknown>;
+	fieldDefinitions: EditorDraftFieldDefinition[];
+}
+
+export type EditorDraftPatchOperation =
+	| { op: "set"; field: string; value: unknown }
+	| { op: "clear"; field: string };
+
+export interface EditorDraftPatchEffect {
+	type: "editor-draft-patch";
+	operations: EditorDraftPatchOperation[];
+}
+
+export interface EditorDraftInvocationReceipt {
+	entryId: string;
+	locale: string | null;
+	baseRevision: string;
+	generation: number;
+	invocationId: string;
+	fieldDefinitions: EditorDraftFieldDefinition[];
+}
 
 // ── Response ─────────────────────────────────────────────────────────────────
 
 export interface BlockResponse {
 	blocks: Block[];
 	toast?: { message: string; type: "success" | "error" | "info" };
+	patch?: EditorDraftPatchEffect;
+	refresh?: true;
+	navigate?: LinkTarget;
+}
+
+/** Bounded host effects returned by a content-editor action route. */
+export interface ContentEditorActionResponse {
+	toast?: { message: string; type: "success" | "error" | "info" };
+	refresh?: true;
+	navigate?: LinkTarget;
+	patch?: EditorDraftPatchEffect;
 }

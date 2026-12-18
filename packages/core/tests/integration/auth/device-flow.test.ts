@@ -86,6 +86,25 @@ describe("Device Code Request", () => {
 		expect(JSON.parse(row!.scopes)).toEqual(["content:read", "media:read"]);
 	});
 
+	it("should store each requested scope once", async () => {
+		const result = await handleDeviceCodeRequest(
+			db,
+			{ scope: "content:read admin content:read" },
+			"https://example.com/_emdash/device",
+		);
+
+		expect(result.success).toBe(true);
+		if (!result.success) return;
+
+		const row = await db
+			.selectFrom("_emdash_device_codes")
+			.select("scopes")
+			.where("device_code", "=", result.data.device_code)
+			.executeTakeFirstOrThrow();
+
+		expect(JSON.parse(row.scopes)).toEqual(["content:read", "admin"]);
+	});
+
 	it("should reject invalid scopes", async () => {
 		const result = await handleDeviceCodeRequest(
 			db,
@@ -349,6 +368,7 @@ describe("Token Revoke", () => {
 	it("should revoke an access token", async () => {
 		// Get tokens via device flow
 		const codeResult = await handleDeviceCodeRequest(db, {}, "https://example.com/_emdash/device");
+		expect(codeResult.success).toBe(true);
 		if (!codeResult.success) return;
 
 		await handleDeviceAuthorize(db, "user-1", Role.ADMIN, {
@@ -359,6 +379,7 @@ describe("Token Revoke", () => {
 			device_code: codeResult.data.device_code,
 			grant_type: "urn:ietf:params:oauth:grant-type:device_code",
 		});
+		expect(tokenResult.success).toBe(true);
 		if (!tokenResult.success) return;
 
 		// Revoke the access token
@@ -380,6 +401,7 @@ describe("Token Revoke", () => {
 	it("should revoke a refresh token and its access tokens", async () => {
 		// Get tokens via device flow
 		const codeResult = await handleDeviceCodeRequest(db, {}, "https://example.com/_emdash/device");
+		expect(codeResult.success).toBe(true);
 		if (!codeResult.success) return;
 
 		await handleDeviceAuthorize(db, "user-1", Role.ADMIN, {
@@ -390,6 +412,7 @@ describe("Token Revoke", () => {
 			device_code: codeResult.data.device_code,
 			grant_type: "urn:ietf:params:oauth:grant-type:device_code",
 		});
+		expect(tokenResult.success).toBe(true);
 		if (!tokenResult.success) return;
 
 		// Revoke the refresh token
@@ -590,5 +613,47 @@ describe("Scope Clamping: Role-based scope restriction", () => {
 		expect(scopes).toContain("media:read");
 		expect(scopes).toContain("media:write");
 		expect(scopes).toContain("schema:read");
+	});
+});
+
+describe("Transfer scopes", () => {
+	async function approveAndExchange(
+		requestedScopes: string,
+		userRole: RoleLevel,
+	): Promise<string[]> {
+		const codeResult = await handleDeviceCodeRequest(
+			db,
+			{ client_id: "emdash-cli", scope: requestedScopes },
+			"https://example.com/_emdash/device",
+		);
+		if (!codeResult.success) throw new Error("device code request failed");
+
+		const authResult = await handleDeviceAuthorize(db, "user-1", userRole, {
+			user_code: codeResult.data.user_code,
+		});
+		if (!authResult.success) throw new Error(authResult.error.code);
+
+		const tokenResult = await handleDeviceTokenExchange(db, {
+			device_code: codeResult.data.device_code,
+			grant_type: "urn:ietf:params:oauth:grant-type:device_code",
+		});
+		if (!tokenResult.success) throw new Error("token exchange failed");
+		return tokenResult.data.scope.split(" ");
+	}
+
+	it("grants an admin a narrow transfer scope without admin", async () => {
+		expect(await approveAndExchange("content:read transfer:analyze", Role.ADMIN)).toEqual([
+			"content:read",
+			"transfer:analyze",
+		]);
+	});
+
+	it("strips transfer scopes for non-admins", async () => {
+		expect(
+			await approveAndExchange(
+				"content:read transfer:export transfer:analyze transfer:execute",
+				Role.EDITOR,
+			),
+		).toEqual(["content:read"]);
 	});
 });

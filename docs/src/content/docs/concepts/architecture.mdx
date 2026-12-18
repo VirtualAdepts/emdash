@@ -1,178 +1,57 @@
 ---
 title: Architecture
-description: How EmDash works under the hood—database-first schema, Live Collections, plugin system, and admin panel.
+description: How an Astro site, EmDash, the admin panel, and the data stores work together.
 ---
 
-import { Aside, Card, CardGrid, Steps } from "@astrojs/starlight/components";
+import { Aside } from "@astrojs/starlight/components";
 
-EmDash integrates deeply with Astro to provide a complete CMS experience. This page explains the key architectural decisions and how the pieces fit together.
+EmDash runs inside an Astro application. The public pages and the admin panel share the EmDash
+runtime, database, and media storage. They are parts of one deployed application rather than a
+frontend and a separate CMS service.
 
-## High-Level Overview
+## The parts of an EmDash site
 
-```
-┌──────────────────────────────────────────────────────────────────┐
-│                         Your Astro Site                          │
-│                                                                  │
-│  ┌────────────────────────────────────────────────────────────┐  │
-│  │                   EmDash Integration                     │  │
-│  │                                                            │  │
-│  │  ┌──────────────┐   ┌──────────────┐   ┌───────────────┐   │  │
-│  │  │   Content    │   │    Admin     │   │    Plugins    │   │  │
-│  │  │    APIs      │   │    Panel     │   │               │   │  │
-│  │  └──────────────┘   └──────────────┘   └───────────────┘   │  │
-│  │                                                            │  │
-│  │  ┌──────────────────────────────────────────────────────┐  │  │
-│  │  │                    Data Layer                        │  │  │
-│  │  │      Database (D1/SQLite)     +  Storage (R2/S3)     │  │  │
-│  │  └──────────────────────────────────────────────────────┘  │  │
-│  └────────────────────────────────────────────────────────────┘  │
-│                                                                  │
-│  ┌────────────────────────────────────────────────────────────┐  │
-│  │                    Astro Framework                         │  │
-│  │         Live Collections · Middleware · Sessions           │  │
-│  └────────────────────────────────────────────────────────────┘  │
-└──────────────────────────────────────────────────────────────────┘
-```
+The following table shows how each part connects through the EmDash runtime:
 
-EmDash runs as an Astro integration. It injects routes for the admin panel and REST APIs, provides a content loader for Live Collections, and manages database migrations and storage connections.
+| Part | Action | Connection |
+| --- | --- | --- |
+| Admin panel | Saves entries and media | Sends changes to the EmDash runtime |
+| Astro pages and components | Query entries for the public site | Read content through the EmDash runtime |
+| EmDash runtime | Applies the content model, publishing rules, queries, plugins, and API behavior | Reads and writes the database and media storage |
+| SQL database | Stores the content model, entries, users, settings, and other records | Used by the EmDash runtime |
+| Media storage | Stores uploaded files | Used by the EmDash runtime |
 
-## Database-First Schema
+Editors use the admin panel to work with content. Site developers decide how that content appears
+by writing Astro pages and components. Both sides use the same content model: the collection and
+field definitions that describe each entry.
 
-Unlike traditional CMSs that define schema in code, EmDash stores schema definitions in the database itself. Two system tables track your content structure:
+The database stores the content model, entries, users, settings, and other CMS records. The media
+storage adapter holds uploaded files. A media field in an entry refers to a stored media item rather
+than placing the file bytes in the content table.
 
-- `_emdash_collections` — Collection metadata (slug, label, features)
-- `_emdash_fields` — Field definitions for each collection
+## What Astro configures
 
-When you create a "products" collection with title and price fields via the admin UI, EmDash:
+An EmDash site needs server rendering because the admin, API routes, and current content are served
+at runtime. Configure Astro with `output: "server"` and an adapter for the deployment platform.
 
-1. Inserts records into `_emdash_collections` and `_emdash_fields`
-2. Runs `ALTER TABLE` to create `ec_products` with the appropriate columns
+Register both React and EmDash in the Astro integrations array. React hydrates the admin panel; if
+`@astrojs/react` is installed but `react()` is missing from the array, the admin page remains on
+**Loading EmDash...**.
 
-This design enables:
+The following Node.js example supplies a SQLite database and local media storage:
 
-- **Runtime schema modification** — Create and edit content types without code changes or rebuilds
-- **Non-developer-friendly setup** — Content editors can design their data model through the UI
-- **Real SQL columns** — Proper indexing, foreign keys, and query optimization
-
-<Aside type="tip">
-	Run `npx emdash types` to generate TypeScript types from the live schema. This gives you type
-	safety for dynamically-defined collections.
-</Aside>
-
-## Per-Collection Tables
-
-Each collection gets its own SQLite table with an `ec_` prefix:
-
-```sql
--- Created when "posts" collection is added
-CREATE TABLE ec_posts (
-  -- System columns (always present)
-  id TEXT PRIMARY KEY,
-  slug TEXT UNIQUE,
-  status TEXT DEFAULT 'draft',  -- draft, published, scheduled
-  author_id TEXT,
-  created_at TEXT DEFAULT (datetime('now')),
-  updated_at TEXT DEFAULT (datetime('now')),
-  published_at TEXT,
-  deleted_at TEXT,              -- Soft delete
-  version INTEGER DEFAULT 1,    -- Optimistic locking
-
-  -- Content columns (from your field definitions)
-  title TEXT NOT NULL,
-  content JSON,                 -- Portable Text
-  excerpt TEXT
-);
-```
-
-**Why per-collection tables instead of a single content table with JSON?**
-
-- Real SQL columns enable proper indexing and queries
-- Foreign keys work correctly
-- Schema is self-documenting in the database
-- No JSON parsing overhead for field access
-- Database tools can inspect schema directly
-
-## Live Collections Integration
-
-EmDash uses Astro 6's Live Collections to serve content at runtime. Content changes are immediately available without static rebuilds.
-
-The `emdashLoader()` implements Astro's `LiveLoader` interface:
-
-```ts
-// src/live.config.ts
-import { defineLiveCollection } from "astro:content";
-import { emdashLoader } from "emdash/runtime";
-
-export const collections = {
-	_emdash: defineLiveCollection({ loader: emdashLoader() }),
-};
-```
-
-<Aside type="note">
-	A single `_emdash` Astro collection wraps all your content types. The loader filters by type
-	internally when you call `getEmDashCollection("posts")`.
-</Aside>
-
-Query content using the provided wrapper functions:
-
-```ts
-import { getEmDashCollection, getEmDashEntry } from "emdash";
-
-// Get all published posts
-const { entries: posts } = await getEmDashCollection("posts");
-
-// Get drafts
-const { entries: drafts } = await getEmDashCollection("posts", {
-	status: "draft",
-});
-
-// Get a single entry by slug
-const { entry: post } = await getEmDashEntry("posts", "my-post-slug");
-```
-
-## Route Injection
-
-The EmDash integration uses Astro's `injectRoute` API to add admin and API routes:
-
-| Path Pattern                          | Purpose                               |
-| ------------------------------------- | ------------------------------------- |
-| `/_emdash/admin/[...path]`          | Admin panel SPA                       |
-| `/_emdash/api/manifest`             | Admin manifest (collections, plugins) |
-| `/_emdash/api/content/[collection]` | CRUD for content entries              |
-| `/_emdash/api/media/*`              | Media library operations              |
-| `/_emdash/api/schema/*`             | Schema management                     |
-| `/_emdash/api/settings`             | Site settings                         |
-| `/_emdash/api/menus/*`              | Navigation menus                      |
-| `/_emdash/api/taxonomies/*`         | Categories, tags, custom taxonomies   |
-
-Routes are injected from the `emdash` package—nothing is copied into your project.
-
-## Data Layer
-
-EmDash uses [Kysely](https://kysely.dev) for type-safe SQL queries across all supported databases:
-
-<CardGrid>
-  <Card title="SQLite" icon="laptop">
-    Local development with `sqlite({ url: "file:./data.db" })`
-  </Card>
-  <Card title="D1" icon="cloudflare">
-    Cloudflare's serverless SQL with `d1({ binding: "DB" })`
-  </Card>
-  <Card title="libSQL" icon="external">
-    Remote SQLite with `libsql({ url: "...", authToken: "..." })`
-  </Card>
-</CardGrid>
-
-Database configuration is passed to the integration in `astro.config.mjs`:
-
-```ts
+```js title="astro.config.mjs"
+import node from "@astrojs/node";
+import react from "@astrojs/react";
 import { defineConfig } from "astro/config";
-import emdash from "emdash/astro";
+import emdash, { local } from "emdash/astro";
 import { sqlite } from "emdash/db";
-import { local } from "emdash/storage";
 
 export default defineConfig({
+	output: "server",
+	adapter: node({ mode: "standalone" }),
 	integrations: [
+		react(),
 		emdash({
 			database: sqlite({ url: "file:./data.db" }),
 			storage: local({
@@ -184,81 +63,61 @@ export default defineConfig({
 });
 ```
 
-## Storage Abstraction
+The integration can use other supported database and storage adapters. A local storage adapter is
+the default when `storage` is omitted, but production deployments need storage that persists across
+application releases and instances. See [Configuration](/reference/configuration/) for the available
+adapters and options.
 
-Media files are stored separately from the database. EmDash supports:
+## How pages query content
 
-- **Local filesystem** — Development and simple deployments
-- **Cloudflare R2** — S3-compatible object storage on the edge
-- **S3-compatible** — Any S3-compatible object storage
+`src/live.config.ts` registers the EmDash loader as an Astro Live Content Collection:
 
-Uploads use signed URLs for direct client-to-storage uploads, bypassing Workers body size limits.
+```ts title="src/live.config.ts"
+import { defineLiveCollection } from "astro:content";
+import { emdashLoader } from "emdash/runtime";
 
-## Plugin Architecture
-
-Plugins extend EmDash through a WordPress-inspired hook system:
-
-- **Content hooks** — `content:beforeSave`, `content:afterSave`, `content:beforeDelete`, `content:afterDelete`
-- **Media hooks** — `media:beforeUpload`, `media:afterUpload`
-- **Isolated storage** — Each plugin gets namespaced KV access
-- **Admin UI extensions** — Dashboard widgets, settings pages, custom field editors
-
-Plugins can run in two modes:
-
-1. **Native** — Full access to the host environment (for first-party plugins)
-2. **Sandboxed** — Run in V8 isolates with capability-based permissions (for third-party plugins on Cloudflare)
-
-```ts
-// astro.config.mjs
-import { seoPlugin } from "@emdash-cms/plugin-seo";
-
-emdash({
-	plugins: [seoPlugin({ maxTitleLength: 60 })],
-});
+export const collections = {
+	_emdash: defineLiveCollection({ loader: emdashLoader() }),
+};
 ```
 
-## Request Flow
+Pages then call `getEmDashCollection()` for a list or `getEmDashEntry()` for one entry. The following
+query loads posts when the page renders:
 
-A typical content request follows this path:
+```astro title="src/pages/posts/index.astro"
+---
+import { getEmDashCollection } from "emdash";
 
-<Steps>
-	1. **Astro receives request** — Your page component runs 2. **Query content** —
-	`getEmDashCollection()` calls Astro's `getLiveCollection()` 3. **Loader executes** —
-	`emdashLoader` queries the appropriate `ec_*` table via Kysely 4. **Data returned** — Entries
-	are mapped to Astro's entry format with `id`, `slug`, and `data` 5. **Page renders** — Your
-	component receives the content and renders HTML
-</Steps>
+const { entries: posts, error } = await getEmDashCollection("posts");
 
-For admin requests:
+if (error) throw error;
+---
 
-<Steps>
-	1. **Middleware authenticates** — Validates session token 2. **API route handles request** — CRUD
-	operations via repositories 3. **Hooks fire** — `beforeCreate`, `afterUpdate`, etc. 4. **Database
-	updates** — Kysely executes SQL 5. **Response returned** — JSON response to admin SPA
-</Steps>
+<ul>{posts.map((post) => <li>{post.data.title}</li>)}</ul>
+```
 
-## Virtual Modules
+A server-rendered page runs this query for incoming requests, subject to any cache you configure. A
+prerendered page runs it during the build and cannot show later edits until another build.
 
-EmDash generates virtual modules at build time to configure the runtime:
+## How the model changes
 
-| Module                           | Purpose                             |
-| -------------------------------- | ----------------------------------- |
-| `virtual:emdash/config`        | Database and storage configuration  |
-| `virtual:emdash/dialect`       | Database dialect factory            |
-| `virtual:emdash/plugin-admins` | Static imports for plugin admin UIs |
+Administrators can create collections and fields in the admin panel. EmDash changes the database
+schema so later entries and queries use the new model. Seed files provide a version-controlled way
+to describe a starting model for another environment, and generated TypeScript declarations help
+developers use the current model in code.
 
-This approach ensures bundlers can properly resolve and tree-shake plugin code.
+These tools describe and change the same model; they do not create parallel copies. Read [Content
+model](/concepts/content-model/) for the workflow and data-safety boundaries.
 
-## Next Steps
+## How plugins extend the runtime
 
-<CardGrid>
-	<Card title="Collections" icon="document">
-		Learn about [content collections and field types](/concepts/collections/).
-	</Card>
-	<Card title="Content Model" icon="open-book">
-		Understand the [database-first content model](/concepts/content-model/).
-	</Card>
-	<Card title="Admin Panel" icon="setting">
-		Explore the [admin panel architecture](/concepts/admin-panel/).
-	</Card>
-</CardGrid>
+Plugins can respond to content and media events and add API routes, settings, or admin interfaces.
+Native plugins run with the host application's access. Standard-format plugins can run in an
+isolated runtime when the site configures a sandbox runner and grants capabilities. Read [Choose a
+plugin format](/plugins/creating-plugins/choosing-a-format/) before installing or building one.
+
+<Aside>
+	The contributor [architecture internals](/contributing/architecture/) page covers request order,
+	database tables, and other implementation details. Site builders do not need those details to
+	configure or query EmDash.
+</Aside>

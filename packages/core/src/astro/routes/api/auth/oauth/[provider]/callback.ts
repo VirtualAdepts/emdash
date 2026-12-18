@@ -12,17 +12,32 @@ import {
 	handleOAuthCallback,
 	OAuthError,
 	Role,
+	isValidMicrosoftTenant,
+	secureCompare,
 	type OAuthConsumerConfig,
 	type RoleLevel,
 } from "@emdash-cms/auth";
 import { createKyselyAdapter } from "@emdash-cms/auth/adapters/kysely";
 
-import { getPublicOrigin } from "#api/public-url.js";
-import { createOAuthStateStore } from "#auth/oauth-state-store.js";
+import {
+	clearFirstAdminClaim,
+	createFirstAdmin,
+	finalizeSetup,
+	findClaimedFirstAdmin,
+} from "#api/setup-complete.js";
+import { getSiteOrigin } from "#api/site-origin.js";
+import { deleteAuthCookie, getAuthCookie, publicOriginIsHttps } from "#auth/auth-cookie.js";
+import { getOAuthEnv } from "#auth/oauth-env.js";
+import { createOAuthStateStore, oauthStateCookie } from "#auth/oauth-state-store.js";
+import { startUserSession } from "#auth/start-user-session.js";
+import type { AuthProviderDescriptor } from "#auth/types.js";
+import { OptionsRepository } from "#db/repositories/options.js";
 
-type ProviderName = "github" | "google";
+import { SESSION_UNAVAILABLE_MESSAGE } from "../../../../../session-user.js";
 
-const VALID_PROVIDERS = new Set<string>(["github", "google"]);
+type ProviderName = "github" | "google" | "microsoft";
+
+const VALID_PROVIDERS = new Set<string>(["github", "google", "microsoft"]);
 
 function isValidProvider(provider: string): provider is ProviderName {
 	return VALID_PROVIDERS.has(provider);
@@ -38,9 +53,30 @@ function envString(env: Record<string, unknown>, ...keys: string[]): string | un
 }
 
 /**
+ * The `emailVerified` option passed to `microsoft()` in the site config
+ */
+function getMicrosoftEmailVerified(
+	authProviders: AuthProviderDescriptor[] | undefined,
+): boolean | undefined {
+	const options = authProviders?.find((p) => p.id === "microsoft")?.config;
+	if (
+		options &&
+		typeof options === "object" &&
+		"emailVerified" in options &&
+		typeof options.emailVerified === "boolean"
+	) {
+		return options.emailVerified;
+	}
+	return undefined;
+}
+
+/**
  * Get OAuth config from environment variables
  */
-function getOAuthConfig(env: Record<string, unknown>): OAuthConsumerConfig["providers"] {
+function getOAuthConfig(
+	env: Record<string, unknown>,
+	microsoftEmailVerified: boolean | undefined,
+): OAuthConsumerConfig["providers"] {
 	const providers: OAuthConsumerConfig["providers"] = {};
 
 	// GitHub
@@ -71,10 +107,36 @@ function getOAuthConfig(env: Record<string, unknown>): OAuthConsumerConfig["prov
 		};
 	}
 
+	// Microsoft
+	const microsoftClientId = envString(
+		env,
+		"EMDASH_OAUTH_MICROSOFT_CLIENT_ID",
+		"MICROSOFT_CLIENT_ID",
+	);
+	const microsoftClientSecret = envString(
+		env,
+		"EMDASH_OAUTH_MICROSOFT_CLIENT_SECRET",
+		"MICROSOFT_CLIENT_SECRET",
+	);
+	const microsoftTenant = envString(env, "EMDASH_OAUTH_MICROSOFT_TENANT_ID", "MICROSOFT_TENANT_ID");
+	if (
+		microsoftClientId &&
+		microsoftClientSecret &&
+		microsoftTenant &&
+		isValidMicrosoftTenant(microsoftTenant)
+	) {
+		providers.microsoft = {
+			clientId: microsoftClientId,
+			clientSecret: microsoftClientSecret,
+			tenant: microsoftTenant,
+			emailVerified: microsoftEmailVerified,
+		};
+	}
+
 	return providers;
 }
 
-export const GET: APIRoute = async ({ params, request, locals, session, redirect }) => {
+export const GET: APIRoute = async ({ params, request, locals, session, cookies, redirect }) => {
 	const { emdash } = locals;
 	const provider = params.provider;
 
@@ -113,12 +175,12 @@ export const GET: APIRoute = async ({ params, request, locals, session, redirect
 	}
 
 	try {
-		// Get OAuth providers from environment
-		// eslint-disable-next-line typescript-eslint(no-unsafe-type-assertion) -- locals.runtime is injected by the Cloudflare adapter at runtime; not declared on App.Locals since the adapter is optional
-		const runtimeLocals = locals as unknown as { runtime?: { env?: Record<string, unknown> } };
-		// eslint-disable-next-line typescript-eslint(no-unsafe-type-assertion) -- import.meta.env is typed as ImportMetaEnv but we need Record<string, unknown> for getOAuthConfig
-		const env = runtimeLocals.runtime?.env ?? (import.meta.env as Record<string, unknown>);
-		const providers = getOAuthConfig(env);
+		// Astro 6 removed `Astro.locals.runtime.env` (reading it throws).
+		// Cloudflare bindings come from `virtual:emdash/env`. On Node that
+		// export is undefined; production reads `process.env`, and
+		// build-time `import.meta.env` is only a dev fallback.
+		const env = await getOAuthEnv();
+		const providers = getOAuthConfig(env, getMicrosoftEmailVerified(emdash.config.authProviders));
 
 		if (!providers[provider]) {
 			return redirect(
@@ -126,10 +188,53 @@ export const GET: APIRoute = async ({ params, request, locals, session, redirect
 			);
 		}
 
+		if (!session) {
+			return redirect(
+				`/_emdash/admin/login?error=server_error&message=${encodeURIComponent(SESSION_UNAVAILABLE_MESSAGE)}`,
+			);
+		}
+
+		// Checked before the state store is read, so a callback URL opened in
+		// another browser neither signs it in nor uses up the stored state.
+		const stateCookie = oauthStateCookie(state);
+		const browserState = stateCookie
+			? getAuthCookie(cookies, stateCookie, publicOriginIsHttps(url, emdash?.config))
+			: undefined;
+		if (!stateCookie || !browserState || !secureCompare(browserState, state)) {
+			throw new OAuthError("invalid_state", "Invalid OAuth state");
+		}
+		deleteAuthCookie(cookies, stateCookie);
+
+		const adapter = createKyselyAdapter(emdash.db);
+		const stateStore = createOAuthStateStore(emdash.db);
+
 		const config: OAuthConsumerConfig = {
-			baseUrl: `${getPublicOrigin(url, emdash?.config)}/_emdash`,
+			baseUrl: `${getSiteOrigin(url, emdash?.config)}/_emdash`,
 			providers,
 			canSelfSignup: async (email: string) => {
+				// During setup the first user becomes admin. setup_complete is
+				// written only after that user exists, so concurrent callbacks can
+				// all read it as unset; the conditional insert picks one of them.
+				const options = new OptionsRepository(emdash.db);
+				const setupComplete = await options.get("emdash:setup_complete");
+				if (setupComplete !== true && setupComplete !== "true") {
+					return {
+						allowed: true,
+						role: Role.ADMIN,
+						createUser: async (newUser, account) => {
+							const admin = await createFirstAdmin(emdash.db, {
+								email: newUser.email,
+								name: newUser.name ?? null,
+								avatarUrl: newUser.avatarUrl,
+								emailVerified: newUser.emailVerified,
+								claim: account,
+							});
+							const adminId = admin?.id ?? (await findClaimedFirstAdmin(emdash.db, account));
+							return adminId ? adapter.getUserById(adminId) : null;
+						},
+					};
+				}
+
 				// Extract domain from email
 				const domain = email.split("@")[1]?.toLowerCase();
 				if (!domain) {
@@ -168,15 +273,19 @@ export const GET: APIRoute = async ({ params, request, locals, session, redirect
 			},
 		};
 
-		const adapter = createKyselyAdapter(emdash.db);
-		const stateStore = createOAuthStateStore(emdash.db);
-
+		const options = new OptionsRepository(emdash.db);
+		const setupCompleteBefore = await options.get("emdash:setup_complete");
 		const user = await handleOAuthCallback(config, adapter, provider, code, state, stateStore);
+		const isFirstUser = setupCompleteBefore !== true && setupCompleteBefore !== "true";
 
-		// Create session
-		if (session) {
-			session.set("user", { id: user.id });
+		// finalizeSetup is idempotent.
+		if (isFirstUser) {
+			await clearFirstAdminClaim(emdash.db, user.id);
+			await finalizeSetup(emdash.db);
+			console.log(`[oauth] Setup complete: created admin user via ${provider} (${user.email})`);
 		}
+
+		await startUserSession(emdash.db, session, user.id);
 
 		// Redirect to admin dashboard
 		return redirect("/_emdash/admin");
@@ -197,6 +306,16 @@ export const GET: APIRoute = async ({ params, request, locals, session, redirect
 				case "signup_not_allowed":
 					message = "Self-signup is not allowed for your email. Please contact an administrator.";
 					break;
+				case "invite_invalid":
+					message = "This invite link is invalid or has expired. Please ask for a new one.";
+					break;
+				case "invite_email_mismatch":
+					message = "This invite was sent to a different email address than your account.";
+					break;
+				case "invite_email_unverified":
+					message =
+						"Your account's email is not verified by the provider. Please verify it and try again.";
+					break;
 				case "user_not_found":
 					message = "Your account was not found. It may have been deleted.";
 					break;
@@ -205,6 +324,9 @@ export const GET: APIRoute = async ({ params, request, locals, session, redirect
 					break;
 				case "profile_fetch_failed":
 					message = "Failed to retrieve your profile. Please try again.";
+					break;
+				case "id_token_invalid":
+					message = "Could not verify your sign-in with the provider. Please try again.";
 					break;
 				default:
 					message = "Authentication failed. Please try again.";

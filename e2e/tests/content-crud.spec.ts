@@ -12,8 +12,10 @@
 import { test, expect } from "../fixtures";
 
 // Regex patterns
-const CONTENT_EDIT_URL_PATTERN = /\/content\/posts\/[A-Z0-9]+$/;
-const CONTENT_ID_PATTERN = /\/content\/posts\/[A-Z0-9]+$/;
+// Edit-route navigation preserves the entry's locale as a `?locale=` search
+// param (see #1242), so the URL may carry a query string after the ULID.
+const CONTENT_EDIT_URL_PATTERN = /\/content\/posts\/[A-Z0-9]+(?:\?.*)?$/;
+const CONTENT_ID_PATTERN = /\/content\/posts\/[A-Z0-9]+(?:\?.*)?$/;
 const NEW_CONTENT_URL_PATTERN = /\/content\/posts\/new(?:[?#].*)?$/;
 
 test.describe("Content CRUD", () => {
@@ -72,6 +74,35 @@ test.describe("Content CRUD", () => {
 			await expect(admin.page).toHaveURL(CONTENT_EDIT_URL_PATTERN, {
 				timeout: 10000,
 			});
+		});
+
+		test("explains the first save as a draft and offers publishing after it", async ({
+			admin,
+		}, testInfo) => {
+			await admin.goToNewContent("posts");
+			await admin.waitForLoading();
+
+			const saveDraft = admin.page.getByRole("button", { name: "Save draft" });
+			await expect(saveDraft).toBeVisible();
+			await expect(
+				admin.page.getByText(
+					"Saving creates a draft that stays off the site. You can publish it after the first save.",
+				),
+			).toBeVisible();
+			await expect(
+				admin.page.getByRole("button", { name: "Publish now", exact: true }),
+			).not.toBeVisible();
+
+			await admin.fillField("title", `First Draft Save ${testInfo.retry}`);
+			await saveDraft.click();
+
+			await expect(admin.page).toHaveURL(CONTENT_EDIT_URL_PATTERN, { timeout: 10000 });
+			await expect(admin.page.getByRole("status").filter({ hasText: "Saved" })).toHaveText("Saved");
+			await expect(
+				admin.page.getByRole("button", { name: "Publish now", exact: true }),
+			).toBeVisible();
+			await expect(admin.page.getByText("This version is not visible on the site")).toBeVisible();
+			await expect(admin.page.getByRole("button", { name: "Save draft" })).toHaveCount(0);
 		});
 
 		test("auto-generates slug from title", async ({ admin }) => {
@@ -140,12 +171,12 @@ test.describe("Content CRUD", () => {
 			expect(count).toBeGreaterThan(0);
 		});
 
-		test("publish action changes status", async ({ admin }) => {
+		test("publish action changes status", async ({ admin }, testInfo) => {
 			// Create a new draft post first
 			await admin.goToNewContent("posts");
 			await admin.waitForLoading();
 
-			await admin.fillField("title", "Draft to Publish Test");
+			await admin.fillField("title", `Draft to Publish Test ${testInfo.retry}`);
 			await admin.clickSave();
 
 			// Wait for redirect to edit page (confirms save succeeded)
@@ -153,12 +184,21 @@ test.describe("Content CRUD", () => {
 				timeout: 10000,
 			});
 
-			// Look for publish button
-			const publishButton = admin.page.getByRole("button", { name: "Publish" });
-			if (await publishButton.isVisible()) {
-				await publishButton.click();
-				await admin.waitForLoading();
-			}
+			// Publish the draft
+			const publishButton = admin.page.getByRole("button", {
+				name: "Publish now",
+				exact: true,
+			});
+			await expect(publishButton).toBeVisible();
+			await publishButton.click();
+			await admin.page
+				.getByRole("dialog", { name: "Publish now?" })
+				.getByRole("button", { name: "Publish now", exact: true })
+				.click();
+
+			await expect(admin.page.getByText("Live version", { exact: true })).toBeVisible({
+				timeout: 10000,
+			});
 		});
 	});
 });

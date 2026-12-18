@@ -1,129 +1,133 @@
 # Contributing to EmDash
 
-> **Beta.** EmDash is published to npm. During development you work inside the monorepo — packages use `workspace:*` links, so everything "just works" without publishing.
+EmDash is published to npm and in active use. During development you work inside the monorepo -- packages use `workspace:*` links, so everything works without publishing.
+
+This guide covers setup, policy, and the rules around opening a PR. For code patterns (SQL, API routes, authorization, performance, Lingui, RTL, etc.), see [AGENTS.md](AGENTS.md).
+
+## Project processes
+
+`CONTRIBUTING.md` is the directory for project processes. The detailed policies live in focused documents:
+
+| Subject                                                      | Canonical document                   |
+| ------------------------------------------------------------ | ------------------------------------ |
+| Roles, decisions, membership, and public or private channels | [Governance](GOVERNANCE.md)          |
+| Maintainer review and merge requirements                     | [Maintaining EmDash](MAINTAINING.md) |
+| Feature plans and RFCs                                       | [Proposals](proposals/README.md)     |
+| Project-led priorities and planning horizons                 | [Roadmap](ROADMAP.md)                |
+| Project Team triage                                          | [Triage guide](TRIAGE.md)            |
+| AI-assisted contributions and communication                  | [AI usage policy](AI_POLICY.md)      |
 
 ## Prerequisites
 
-- **Node.js** 22+
+- **Node.js** 22.23.4+ (or 24+)
 - **pnpm** 10+ (`corepack enable` if you don't have it)
 - **Git**
 
-## Quick Setup
+## Setup
 
 ```bash
 git clone https://github.com/emdash-cms/emdash.git && cd emdash
 pnpm install
-pnpm build          # build all packages (required before first run)
+pnpm build   # required before first run
 ```
 
-### Run the Demo
+### Run the demo
 
-The `demos/simple/` app is the primary development target. It uses Node.js + SQLite — no Cloudflare account needed.
+`demos/simple/` is the primary development target. Node.js + SQLite, no Cloudflare account needed.
 
 ```bash
 cd demos/simple
 pnpm dev    # http://localhost:4321
 ```
 
-Open the admin at `http://localhost:4321/_emdash/admin`. The setup wizard runs automatically on first launch — it creates the database, runs migrations, and prompts you to create an admin account.
+Open the admin at `http://localhost:4321/_emdash/admin`. The setup wizard runs on first launch.
 
-In dev mode, you can skip passkey auth with the dev bypass:
+In dev, skip passkey auth with the dev bypass:
 
 ```
 http://localhost:4321/_emdash/api/setup/dev-bypass?redirect=/_emdash/admin
 ```
 
-To populate the demo with sample content:
+Demo sites apply their `seed/seed.json` automatically on the first request when the database is empty -- there's no separate seed command.
 
-```bash
-pnpm seed
-```
+`demos/cloudflare/` runs on the real `workerd` runtime with D1. See its [README](demos/cloudflare/README.md).
 
-### Run with Cloudflare (optional)
+### Templates
 
-`demos/cloudflare/` runs on the real `workerd` runtime with D1. See its [README](demos/cloudflare/README.md) for setup.
-
-### Developing Templates
-
-Templates in `templates/` are workspace members and can be run directly:
+Templates in `templates/` are workspace members and runnable directly:
 
 ```bash
 cd templates/portfolio
-pnpm bootstrap   # first time — set up database and seed content
-pnpm dev         # run dev server
+pnpm dev
 ```
 
-Available templates: `blog`, `portfolio`, `marketing`.
+Available templates: `blank`, `starter`, `blog`, `portfolio`, `marketing`, plus a `-cloudflare` variant of each runnable template. Seed content is applied automatically on first request. To start fresh with SQLite, stop the dev server and delete `data.db`, `data.db-wal`, and `data.db-shm` before restarting. This permanently discards the local content. For D1, reset the local database binding.
 
-To start fresh, delete the database and re-bootstrap:
+### Watch mode
 
-```bash
-rm templates/portfolio/data.db
-cd templates/portfolio && pnpm bootstrap
-```
-
-## Repository Layout
-
-This is a pnpm monorepo. Here's what each directory is for:
-
-| Directory                 | What it is                                                                                    | When you'd work here           |
-| ------------------------- | --------------------------------------------------------------------------------------------- | ------------------------------ |
-| `packages/core/`          | The main `emdash` package — Astro integration, REST API, database, schema management, plugins | Most core development          |
-| `packages/admin/`         | React SPA for the admin UI (`@emdash-cms/admin`)                                              | Admin UI changes, translations |
-| `packages/auth/`          | Authentication — passkeys, OAuth, magic links (`@emdash-cms/auth`)                            | Auth flow changes              |
-| `packages/cloudflare/`    | Cloudflare Workers adapter + plugin sandbox (`@emdash-cms/cloudflare`)                        | Cloudflare-specific features   |
-| `packages/blocks/`        | Portable Text block definitions (`@emdash-cms/blocks`)                                        | Content block types            |
-| `packages/create-emdash/` | `create-emdash` CLI scaffolder                                                                | Project scaffolding            |
-| `packages/plugins/`       | First-party plugins (each subdirectory is a package)                                          | Plugin development             |
-| `demos/simple/`           | Primary dev/test app (Node.js + SQLite)                                                       | Running and testing locally    |
-| `demos/cloudflare/`       | Cloudflare Workers demo (D1)                                                                  | Testing on CF runtime          |
-| `templates/`              | Starter templates (blog, portfolio, marketing + CF variants)                                  | Template development           |
-| `docs/`                   | Documentation site (Starlight)                                                                | Docs changes                   |
-| `e2e/`                    | Playwright test fixtures                                                                      | E2E test infrastructure        |
-| `i18n/`                   | Translation status dashboard (Lunaria)                                                        | Translation tracking           |
-
-## Development Workflow
-
-### Watch Mode
-
-For iterating on core packages alongside the demo, run two terminals:
+When iterating on `packages/core` alongside a demo, run two terminals:
 
 ```bash
-# Terminal 1 — rebuild packages/core on change
+# Terminal 1
 cd packages/core && pnpm dev
 
-# Terminal 2 — run the demo
+# Terminal 2
 cd demos/simple && pnpm dev
 ```
 
-Changes to `packages/core/src/` will be picked up by the demo's dev server automatically.
+Core changes propagate to the demo automatically.
 
-### Checks
+## Repository Layout
 
-Run these from the repo root before committing:
+| Directory                 | What it is                                                                                                                                        |
+| ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `packages/core/`          | Main `emdash` package -- Astro integration, REST API, database, schema, plugins                                                                   |
+| `packages/admin/`         | React admin UI SPA (`@emdash-cms/admin`)                                                                                                          |
+| `packages/auth/`          | Auth -- passkeys, OAuth, magic links (`@emdash-cms/auth`)                                                                                         |
+| `packages/cloudflare/`    | Cloudflare Workers adapter + plugin sandbox                                                                                                       |
+| `packages/blocks/`        | Portable Text block definitions                                                                                                                   |
+| `packages/create-emdash/` | `create-emdash` CLI scaffolder                                                                                                                    |
+| `packages/plugins/`       | First-party plugins                                                                                                                               |
+| `demos/`                  | Dev/test apps (`simple`, `cloudflare`, `postgres`, ...)                                                                                           |
+| `templates/`              | Starter templates                                                                                                                                 |
+| `skills/`                 | Agent skills; those listed in `scripts/sync-skills-repo.mjs` publish to [emdash-cms/skills](https://github.com/emdash-cms/skills) on each release |
+| `docs/`                   | Documentation site (Starlight)                                                                                                                    |
+| `e2e/`                    | Playwright test infrastructure                                                                                                                    |
+| `i18n/`                   | Translation status dashboard (Lunaria)                                                                                                            |
+
+## Checks
+
+Run before pushing:
 
 ```bash
-pnpm typecheck    # TypeScript (packages)
-pnpm lint         # full type-aware lint
-pnpm format       # auto-format with oxfmt (tabs, not spaces)
+pnpm typecheck   # TypeScript (packages)
+pnpm lint        # full type-aware lint
+pnpm format      # auto-format with oxfmt (tabs)
+pnpm test        # all packages
+pnpm test:e2e    # Playwright
 ```
 
-Type checking **must** pass. Lint **must** pass. Don't commit with known failures.
+`pnpm build` is required before the first typecheck in a fresh checkout. Scoped package typechecks such as `pnpm --filter @emdash-cms/plugin-cli typecheck` resolve internal workspace type declarations from `dist/`, which the build emits; this matches CI's build-then-typecheck order.
 
-### Tests
+`pnpm test:e2e` runs the fixture against the built packages in `dist/` and only builds what is missing, so run `pnpm build` after changing package source.
+
+Tests use real in-memory SQLite -- no mocking. Each test gets a fresh database. Typecheck and lint must pass.
+
+### Visual regression tests
+
+The admin UI has a Playwright visual-regression suite (`e2e/tests/visual-regression.spec.ts`) that screenshots key screens in both LTR (English) and RTL (Arabic). It is gated behind `EMDASH_VISUAL=1` so it stays out of the default `pnpm test:e2e` run:
 
 ```bash
-pnpm test                                    # all packages
-cd packages/core && pnpm test                # core only
-cd packages/core && pnpm test --watch        # watch mode
-pnpm test:e2e                                # Playwright (starts its own server)
+EMDASH_VISUAL=1 pnpm test:e2e visual-regression
 ```
 
-Tests use real in-memory SQLite — no mocking. Each test gets a fresh database.
+Baselines are platform-specific. **CI (Linux) is the source of truth** -- committed baselines are `*-chromium-linux.png`. Locally generated macOS/Windows baselines (`*-darwin.png`, `*-win32.png`) are gitignored; never commit them, they won't match CI.
 
-### Building Your Own Site (Inside the Monorepo)
+When a PR changes how a screen renders, the `Visual Regression` check goes red and a bot posts a sticky comment with the diff images. A maintainer reviews the diffs and, if the change is intended, comments `/accept-baselines`. The `Visual Regression — Apply` job then commits the regenerated Linux baselines to the PR branch. Baselines are never updated automatically on push -- a maintainer must accept each change.
 
-Copy a template into `demos/`, give it a unique `name` in `package.json`, run `pnpm install`, and start developing:
+### Building your own site in the monorepo
+
+Copy a template into `demos/`, give it a unique `name` in `package.json`, install, and run:
 
 ```bash
 cp -r templates/blog demos/my-site
@@ -132,54 +136,106 @@ pnpm install
 cd demos/my-site && pnpm dev
 ```
 
-Your site uses `workspace:*` links to the local packages, so core changes are reflected immediately (with watch mode).
+Your site uses `workspace:*` links, so core changes are reflected immediately.
 
-## Key Architectural Concepts
+## Contribution Policy
 
-- **Schema lives in the database**, not in code. `_emdash_collections` and `_emdash_fields` are the source of truth.
-- **Real SQL tables** per collection (`ec_posts`, `ec_products`), not EAV.
-- **Kysely** for all queries. Never interpolate into SQL — see `AGENTS.md` for the full rules.
-- **Handler layer** (`api/handlers/*.ts`) holds business logic. Route files are thin wrappers.
-- **Middleware chain**: runtime init → setup check → auth → request context.
+### Choose a contribution path
 
-## Adding a Migration
+| Type                                       | Process                                                                                                                                                     |
+| ------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Bug fix**                                | Open an implementation PR directly. Include a regression test when it can protect meaningful behavior; otherwise include the reproduction and verification. |
+| **Documentation or tests**                 | Open an implementation PR directly.                                                                                                                         |
+| **Translation**                            | Open an implementation PR directly. Follow [Translating EmDash](https://docs.emdashcms.com/contributing/translating/).                                      |
+| **Chore**                                  | Open an implementation PR directly when it is concrete and scoped. Dependency upgrades normally come through Renovate or Dependabot.                        |
+| **Behavior-preserving refactor**           | Open an implementation PR directly and show that behavior is unchanged.                                                                                     |
+| **Behavior-preserving performance change** | Open an implementation PR directly with relevant measurements.                                                                                              |
+| **Feature**                                | Get a [feature plan or RFC](proposals/README.md) accepted before opening the implementation PR.                                                             |
 
-1. Create `packages/core/src/database/migrations/NNN_description.ts` (zero-padded sequence number).
-2. Export `up(db)` and `down(db)` functions.
-3. **Register it** in `packages/core/src/database/migrations/runner.ts` — migrations are statically imported, not auto-discovered (Workers bundler compatibility).
+A bounded, additive feature normally uses a feature-plan PR without a separate Discussion. A broader or harder-to-reverse feature starts with an Ideas Discussion and then uses an RFC PR. Every implementation PR marked as a Feature links its merged design PR.
 
-## Adding an API Route
+Do not open prototype or draft implementation PRs against EmDash while the design is unresolved. Prototype locally or in a fork and link the evidence from the design PR.
 
-1. Create the file in `packages/core/src/astro/routes/api/`.
-2. Start with `export const prerender = false;`.
-3. Use `apiError()`, `handleError()`, `parseBody()` from `#api/`.
-4. Check authorization with `requirePerm()` on all state-changing routes.
-5. Register the route in `packages/core/src/astro/integration/routes.ts`.
+### What we don't accept
 
-## Internationalization (i18n)
+- **Drive-by changes.** Open a PR only when you use EmDash and encountered the problem, maintain a relevant upstream integration, or received prior Maintainer approval for that specific change.
+- **Speculative refactors** that don't solve a concrete problem.
+- **Dependency upgrades** outside Renovate/Dependabot.
+- **Drive-by "improvements"** in code unrelated to your change.
+- **Bulk/spray PRs** ("fix all lint warnings", "add types everywhere").
 
-The admin UI is translatable using [Lingui](https://lingui.dev). All user-visible strings in `packages/admin/src/` should be wrapped for translation.
+### AI-assisted contributions
 
-### Making strings translatable
+AI-assisted contributions are welcome. The human submitter remains responsible for the change, reviews the complete output, tests it, and discloses the models or tools used.
 
-Use the `t` tagged template for plain strings and `<Trans>` for strings containing JSX:
+Read the [AI usage policy](AI_POLICY.md) before using an agent to open an issue or pull request or to participate in project communication. Agents cannot open design PRs or comment on issues, Discussions, or design PRs. Their participation in implementation-PR conversation is limited to explicitly requested code review and replies to code review.
+
+### Interface screenshots
+
+An issue that refers to the interface must include a screenshot showing the reported state. A PR that changes the UI must include before-and-after screenshots of every screen it affects. For a new screen, the after state is enough. Describe the behavior in text as well, and use alt text that identifies the screen and relevant state.
+
+Put each pair side by side in a two-column table, cropped to the changed area, at the same viewport and with the same content, and put extra states such as Arabic in a collapsed `<details>` block:
+
+```markdown
+| Before                                                                  | After                                                                                      |
+| ----------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| ![Status filter before the change, a plain select](./status-before.png) | ![Status filter after the change, a menu with an icon for each status](./status-after.png) |
+
+<details>
+<summary>Arabic</summary>
+
+| Before                                                                            | After                                                                                                |
+| --------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| ![Arabic status filter before the change, a plain select](./status-ar-before.png) | ![Arabic status filter after the change, a menu with an icon for each status](./status-ar-after.png) |
+
+</details>
+```
+
+In the GitHub web interface, drag or paste the images into the issue or PR body. From GitHub CLI 2.99.0 or later, use the repeatable `--attach` flag with issue and PR create, edit, or comment commands. CLI `--attach` uploads require write access to the repository; web interface uploads do not.
+
+The following command attaches two screenshots to a PR body:
+
+```bash
+gh pr create --body-file /tmp/emdash-pr.md \
+	--attach './before.png#Settings screen before the change' \
+	--attach './after.png#Settings screen after the change'
+```
+
+If the body contains `![Settings screen after the change](./after.png)`, pass `--attach ./after.png` to upload the image and replace the local path in place. GitHub appends attached files that are not referenced in the body. See [Attaching files with GitHub CLI](https://docs.github.com/en/github-cli/github-cli/attaching-files-with-github-cli) for the supported formats and size limits.
+
+### PR rules
+
+- Branch from `main`.
+- Fill out the PR template completely. **PRs with an empty or missing template will be closed automatically.** The template is loaded by the GitHub UI; if you create a PR via API/CLI, copy `.github/PULL_REQUEST_TEMPLATE.md` into the body.
+- For a design PR, use [the design template](.github/PULL_REQUEST_TEMPLATE/design.md), prefix the title with `design:`, and limit the change to `proposals/`. In the GitHub web interface, add `?template=design.md` to the new-PR URL to load the design template.
+- `pnpm typecheck` and `pnpm lint` must pass before pushing.
+- Run relevant tests.
+- Include screenshots for every UI change.
+- Commit messages describe _why_, not just _what_.
+
+## Changesets
+
+Follow [Writing and reviewing changesets](.changeset/README.md) for when a change needs one, package bump types, the user-facing writing standard, examples, and review criteria.
+
+Create the file with the Changesets CLI, then edit the generated Markdown:
+
+```bash
+pnpm changeset
+```
+
+## Internationalization
+
+The admin UI is translatable using [Lingui](https://lingui.dev). All user-visible strings in `packages/admin/src/` should be wrapped.
 
 ```tsx
 import { Trans, useLingui } from "@lingui/react/macro";
 
 function MyComponent() {
 	const { t } = useLingui();
-
 	return (
 		<div>
-			{/* Plain strings */}
 			<h1>{t`Settings`}</h1>
-			<label>{t`Email address`}</label>
-
-			{/* Strings with interpolation */}
 			<p>{t`Authentication error: ${error}`}</p>
-
-			{/* Strings containing JSX elements */}
 			<p>
 				<Trans>
 					Don't have an account? <a href="/signup">Sign up</a>
@@ -190,143 +246,21 @@ function MyComponent() {
 }
 ```
 
-After adding or changing translatable strings, run extraction to update the PO catalogs:
+Wrap button labels, headings, descriptions, error messages, placeholders, and `aria-label` on interactive controls. Don't wrap log messages, developer-facing errors, brand names, or URLs. For decorative elements, prefer `aria-hidden="true"` over a translated `aria-label`.
 
-```bash
-pnpm run locale:extract
-```
+**Don't include `messages.po` changes in feature or bugfix PRs.** A workflow runs `pnpm locale:extract` on merge to `main` and commits catalog updates automatically. Including extracted PO changes in non-translation PRs creates churn and merge conflicts because line-number references shift on every edit. If you ran extraction locally and ended up with `.po` changes, revert them before opening the PR.
 
-This updates `packages/admin/src/locales/*/messages.po` with any new or changed strings. Commit the updated PO files alongside your code changes.
+Translation PRs are the exception -- see [Translating EmDash](https://docs.emdashcms.com/contributing/translating/) for the full contributor guide.
 
-### What to wrap
-
-- Button labels, headings, descriptions, error messages, placeholder text — anything a user reads.
-- Don't wrap: log messages, developer-facing errors, HTML attributes that aren't user-visible, or strings that are the same in every language (brand names, URLs). Do wrap `aria-label` when it labels an interactive control, because screen readers announce it to users. For decorative elements, avoid `aria-label` and use `aria-hidden="true"` instead.
-
-For the full translation contributor guide, see [Translating EmDash](https://docs.emdashcms.com/contributing/translating/).
-
-## Contribution Policy
-
-### What we accept
-
-| Type             | Process                                                                                                                         |
-| ---------------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| **Bug fixes**    | Open a PR directly. Include a failing test that reproduces the bug.                                                             |
-| **Docs / typos** | Open a PR directly.                                                                                                             |
-| **Translations** | Open a PR directly. See [Translating EmDash](https://docs.emdashcms.com/contributing/translating/).                             |
-| **Features**     | Open a [Discussion](https://github.com/emdash-cms/emdash/discussions/categories/ideas) and wait for a maintainer to approve it. |
-| **Refactors**    | Open a Discussion first. Refactors are opinionated and need alignment.                                                          |
-| **Performance**  | Open a Discussion first with benchmarks showing the improvement.                                                                |
-
-**Feature PRs without prior maintainer approval will be closed.** This isn't about gatekeeping — it's about not wasting your time on work that might not align with the project's direction. Open a Discussion, let us talk it through, and wait for a maintainer to give the go-ahead before writing code.
-
-### AI-generated PRs
-
-We welcome AI-assisted contributions. They are held to the same quality bar as any other PR:
-
-- The submitter is responsible for the code's correctness, not the AI tool.
-- AI-generated PRs must pass all CI checks, follow the project's code patterns, and include tests.
-- The PR template has an AI disclosure checkbox — please check it. This isn't punitive; it helps reviewers know to pay extra attention to edge cases that AI tools commonly miss.
-- Bulk/spray PRs across the repo (e.g., "fix all lint warnings", "add types everywhere") will be closed. If you see a pattern worth fixing, open a Discussion first.
-
-### What we don't accept
-
-- **Drive-by feature additions.** If there's no Discussion, there's no PR.
-- **Speculative refactors** that don't solve a concrete problem.
-- **Dependency upgrades** outside of Renovate/Dependabot. We manage these centrally.
-- **"Improvements"** to code you haven't been asked to change (added logging, extra error handling, style changes in unrelated files).
-
-## Changesets
-
-Every PR that changes the behavior of a published package needs a **changeset** — a small Markdown file that describes the change for the CHANGELOG and determines the version bump. Without a changeset, the change won't trigger a package release.
-
-### When you need one
-
-- Bug fixes, features, refactors, or any other change that affects a published package's behavior or API.
-- Changes that span multiple packages need one changeset listing all affected packages.
-- If a PR makes more than one distinct change, add a separate changeset for each. Each one becomes its own CHANGELOG entry.
-
-### When you don't
-
-- Docs-only changes, test-only changes, CI/tooling changes, or changes to demo apps and templates (these are in the changeset ignore list).
-
-### How to add one
-
-Run from the repo root:
-
-```bash
-pnpm changeset
-```
-
-This walks you through selecting the affected package(s), the semver bump type, and a description. It creates a randomly-named `.md` file in `.changeset/`.
-
-You can also create one manually — see the existing files in `.changeset/` for the format.
-
-### Writing the description
-
-Start with a present-tense verb describing what the change does, as if completing "This PR...":
-
-- **Adds** — a new feature or capability
-- **Fixes** — a bug fix
-- **Updates** — an enhancement to existing behavior
-- **Removes** — removed functionality
-- **Refactors** — internal restructuring with no behavior change
-
-Focus on how the change affects someone **using** the package, not implementation details. The description ends up in the CHANGELOG, which people read once during upgrades.
-
-**Patch** (bug fixes, refactors, small improvements):
-
-```markdown
----
-"emdash": patch
----
-
-Fixes CLI `--json` flag so JSON output is clean. Log messages now go to stderr when `--json` is set.
-```
-
-**Minor** (new features, non-breaking additions):
-
-```markdown
----
-"emdash": minor
----
-
-Adds `scheduled_at` field to content entries, enabling scheduled publishing via the admin UI.
-```
-
-**Major** (breaking changes) — include migration guidance:
-
-```markdown
----
-"emdash": major
----
-
-Removes the `legacyAuth` option from the integration config. All sites must use passkey authentication.
-
-To migrate, remove `legacyAuth: true` from your `emdash()` config in `astro.config.mjs`.
-```
-
-### Which packages?
-
-Only published packages need changesets. Demos, templates, docs, and test fixtures are excluded. The main packages are:
-
-- `emdash` (core)
-- `@emdash-cms/admin`, `@emdash-cms/auth`, `@emdash-cms/cloudflare`, `@emdash-cms/blocks`
-- `create-emdash`
-- First-party plugins (`@emdash-cms/plugin-*`)
-
-When in doubt, run `pnpm changeset` and it will only show packages that aren't ignored.
-
-## Commits and PRs
-
-- Branch from `main`.
-- Commit messages: describe _why_, not just _what_.
-- Fill out the PR template completely. PRs with an empty template will be closed.
-- Ensure `pnpm typecheck` and `pnpm lint` pass before pushing.
-- Run relevant tests.
+For RTL rules and the full Lingui pattern reference, see [AGENTS.md § Admin UI: Localization](AGENTS.md#admin-ui-localization-lingui).
 
 ## Getting Help
 
-- Read `AGENTS.md` for architecture and code patterns
-- Check the [documentation site](https://docs.emdashcms.com) for guides and API reference
-- Open an issue or ask in the chat
+- [AGENTS.md](AGENTS.md) -- architecture and code patterns
+- [TRIAGE.md](TRIAGE.md) -- guidance for community triagers
+- [GOVERNANCE.md](GOVERNANCE.md) -- roles, decision-making, and team membership
+- [proposals/README.md](proposals/README.md) -- feature plans and RFCs
+- [ROADMAP.md](ROADMAP.md) -- project-led priorities and planning horizons
+- [docs.emdashcms.com](https://docs.emdashcms.com) -- user guides and API reference
+- [Discussions](https://github.com/emdash-cms/emdash/discussions) -- ask questions, propose features
+- [Issues](https://github.com/emdash-cms/emdash/issues) -- bug reports

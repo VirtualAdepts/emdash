@@ -24,7 +24,7 @@ export type { ResolvedPageMetadata } from "./metadata.js";
 
 export { resolveFragments, renderFragments } from "./fragments.js";
 
-export { generateBaseSeoContributions } from "./seo-contributions.js";
+export { generateBaseSeoContributions, generateSiteSeoContributions } from "./seo-contributions.js";
 export { cleanJsonLd, buildBlogPostingJsonLd, buildWebSiteJsonLd } from "./jsonld.js";
 
 /**
@@ -54,5 +54,5 @@ export function getPageRuntime(locals: Record<string, unknown>): EmDashPageRunti
 	return undefined;
 }
 
-// Astro render components are exported from "emdash/ui":
-//   import { EmDashHead, EmDashBodyStart, EmDashBodyEnd } from "emdash/ui";
+// Astro page hooks are exported from "emdash/ui/hooks":
+//   import { EmDashHead, EmDashBodyStart, EmDashBodyEnd } from "emdash/ui/hooks";

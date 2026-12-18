@@ -9,9 +9,16 @@
  */
 
 import { DurableObject } from "cloudflare:workers";
+// oxlint-disable-next-line no-restricted-imports -- marks astro dev, guarded below
+import { hostFetch, markDevServer, publicHosts } from "emdash/internal/egress";
+// @ts-ignore - virtual module resolved by the consumer's Astro build
+import { devServer } from "virtual:emdash/build";
 
 /** Default TTL for preview data (1 hour) */
 const DEFAULT_TTL_MS = 60 * 60 * 1000;
+
+/** The source site named in a signed preview link. */
+const PREVIEW_SOURCES = publicHosts({ dns: "system", devLoopback: true });
 
 /** Valid identifier pattern for snapshot table/column names */
 const SAFE_IDENTIFIER = /^[a-z_][a-z0-9_]*$/;
@@ -58,15 +65,18 @@ export class EmDashPreviewDB extends DurableObject {
 
 		const rows: Record<string, unknown>[] = [];
 		for (const row of cursor) {
-			// eslint-disable-next-line typescript-eslint(no-unsafe-type-assertion) -- SqlStorageCursor yields record-like objects
-			rows.push(row as Record<string, unknown>);
+			rows.push(row);
 		}
 
 		const isRead = READ_PREFIXES.some((p) => sql.trimStart().toUpperCase().startsWith(p));
 
+		// `cursor.rowsWritten` also counts index entries, so it is not an
+		// affected-row count; SQLite `changes()` is.
 		return {
 			rows,
-			changes: isRead ? undefined : cursor.rowsWritten,
+			changes: isRead
+				? undefined
+				: Number(this.ctx.storage.sql.exec("SELECT changes() AS changes").one().changes),
 		};
 	}
 
@@ -141,8 +151,8 @@ export class EmDashPreviewDB extends DurableObject {
 				const gen = this.ctx.storage.sql
 					.exec("SELECT value FROM _emdash_do_meta WHERE key = 'snapshot_generated_at'")
 					.one();
-				// eslint-disable-next-line typescript-eslint(no-unsafe-type-assertion) -- SqlStorageCursor yields loosely-typed rows
-				return { generatedAt: String(gen.value as string | number) };
+				// eslint-disable-next-line typescript/no-base-to-string -- meta column stores a scalar timestamp value
+				return { generatedAt: String(gen.value) };
 			}
 		} catch (error) {
 			// Only swallow "no such table" — surface all other errors
@@ -153,8 +163,10 @@ export class EmDashPreviewDB extends DurableObject {
 		}
 
 		// Fetch snapshot with timeout
+		// This object can run where the EmDash runtime never started.
+		if (import.meta.env.DEV && devServer) markDevServer();
 		const url = `${sourceUrl}/_emdash/api/snapshot${options?.drafts ? "?drafts=true" : ""}`;
-		const response = await fetch(url, {
+		const response = await hostFetch(url, PREVIEW_SOURCES, {
 			headers: { "X-Preview-Signature": signature },
 			signal: AbortSignal.timeout(10_000),
 		});
@@ -220,8 +232,8 @@ export class EmDashPreviewDB extends DurableObject {
 				),
 			];
 			for (const row of tables) {
-				// eslint-disable-next-line typescript-eslint(no-unsafe-type-assertion) -- SqlStorageCursor yields loosely-typed rows
-				const name = String(row.name as string);
+				// eslint-disable-next-line typescript/no-base-to-string -- sqlite_master.name is a scalar text column
+				const name = String(row.name);
 				if (!SAFE_IDENTIFIER.test(name)) {
 					// Skip tables with unsafe names rather than interpolating them
 					continue;

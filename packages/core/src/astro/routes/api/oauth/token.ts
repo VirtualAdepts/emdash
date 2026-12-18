@@ -17,8 +17,10 @@ import type { APIRoute } from "astro";
 import { z } from "zod";
 
 import { apiError, handleError } from "#api/error.js";
+import { OAuthErrorCode } from "#api/errors.js";
 import { handleDeviceTokenExchange, handleTokenRefresh } from "#api/handlers/device-flow.js";
 import { handleAuthorizationCodeExchange } from "#api/handlers/oauth-authorization.js";
+import { BodyTooLargeError, readRequestJson, readRequestText } from "#api/request-body.js";
 
 export const prerender = false;
 
@@ -34,7 +36,7 @@ async function parseTokenBody(request: Request): Promise<Record<string, string>>
 	const contentType = request.headers.get("content-type") ?? "";
 
 	if (contentType.includes("application/x-www-form-urlencoded")) {
-		const text = await request.text();
+		const text = await readRequestText(request);
 		const params = new URLSearchParams(text);
 		const result: Record<string, string> = {};
 		for (const [key, value] of params) {
@@ -45,7 +47,7 @@ async function parseTokenBody(request: Request): Promise<Record<string, string>>
 
 	// Fallback: try JSON
 	try {
-		const json = Object(await request.json()) as Record<string, unknown>;
+		const json = Object(await readRequestJson(request)) as Record<string, unknown>;
 		const result: Record<string, string> = {};
 		for (const [key, value] of Object.entries(json)) {
 			if (typeof value === "string") {
@@ -55,7 +57,8 @@ async function parseTokenBody(request: Request): Promise<Record<string, string>>
 			}
 		}
 		return result;
-	} catch {
+	} catch (error) {
+		if (error instanceof BodyTooLargeError) throw error;
 		return {};
 	}
 }
@@ -86,6 +89,10 @@ const refreshSchema = z.object({
 // ---------------------------------------------------------------------------
 // Handler
 // ---------------------------------------------------------------------------
+
+export const OPTIONS: APIRoute = () => {
+	return new Response(null, { status: 204, headers: OAUTH_PREFLIGHT_HEADERS });
+};
 
 export const POST: APIRoute = async ({ request, locals }) => {
 	const { emdash } = locals;
@@ -153,6 +160,9 @@ export const POST: APIRoute = async ({ request, locals }) => {
 				return oauthError("unsupported_grant_type", `Unsupported grant_type: ${grantType}`, 400);
 		}
 	} catch (error) {
+		if (error instanceof BodyTooLargeError) {
+			return oauthError("invalid_request", "Request body too large", 413);
+		}
 		return handleError(error, "Failed to process token request", "TOKEN_ERROR");
 	}
 };
@@ -166,6 +176,17 @@ const OAUTH_TOKEN_HEADERS: HeadersInit = {
 	"Content-Type": "application/json",
 	"Cache-Control": "no-store",
 	Pragma: "no-cache",
+	// OAuth 2.1 token endpoint is called cross-origin by external clients. Caller
+	// must present PKCE code_verifier / device_code / refresh_token on each request,
+	// so there is no ambient credential for CSRF to exploit.
+	"Access-Control-Allow-Origin": "*",
+};
+
+const OAUTH_PREFLIGHT_HEADERS: HeadersInit = {
+	"Access-Control-Allow-Origin": "*",
+	"Access-Control-Allow-Methods": "POST, OPTIONS",
+	"Access-Control-Allow-Headers": "Content-Type",
+	"Access-Control-Max-Age": "86400",
 };
 
 function oauthSuccess(data: unknown): Response {
@@ -174,7 +195,10 @@ function oauthSuccess(data: unknown): Response {
 
 function oauthError(error: string, description: string, status: number): Response {
 	return Response.json(
-		{ error, error_description: description },
+		{
+			error: error === "INVALID_GRANT" ? OAuthErrorCode.INVALID_GRANT : error,
+			error_description: description,
+		},
 		{ status, headers: OAUTH_TOKEN_HEADERS },
 	);
 }

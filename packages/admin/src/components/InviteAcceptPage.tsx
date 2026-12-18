@@ -3,13 +3,22 @@
  * Validates an invite token, then registers a passkey to complete signup.
  */
 
-import { Button, Input, Loader } from "@cloudflare/kumo";
-import { Link, useSearch } from "@tanstack/react-router";
+import { Input, Loader } from "@cloudflare/kumo";
+import { Trans } from "@lingui/react/macro";
+import { useLingui } from "@lingui/react/macro";
+import { useSearch } from "@tanstack/react-router";
 import * as React from "react";
 
+import { apiPath } from "../api-path.js";
+import { useAdminBranding } from "../lib/admin-branding-context";
 import { validateInviteToken, type InviteVerifyResult } from "../lib/api";
+import { useAuthProviderList } from "../lib/auth-provider-context";
 import { PasskeyRegistration } from "./auth/PasskeyRegistration";
-import { LogoLockup } from "./Logo.js";
+import { BrandLogo } from "./Logo.js";
+import { RouterLinkButton } from "./RouterLinkButton.js";
+
+const INVITE_OPTIONS_PATH = apiPath`/_emdash/api/auth/invite/register-options`;
+const INVITE_COMPLETE_PATH = apiPath`/_emdash/api/auth/invite/complete`;
 
 type InviteStep = "verify" | "register" | "error";
 
@@ -23,14 +32,17 @@ function handleInviteSuccess() {
 }
 
 function RegisterStep({ inviteData, token }: RegisterStepProps) {
+	const { t } = useLingui();
 	const [name, setName] = React.useState("");
+	const [passkeyComplete, setPasskeyComplete] = React.useState(false);
+	const buttonProviders = useAuthProviderList().filter((p) => p.LoginButton);
 
 	return (
 		<div className="space-y-6">
 			<div className="text-center">
 				<div className="inline-flex items-center justify-center w-16 h-16 rounded-full bg-kumo-brand/10 mx-auto mb-4">
 					<svg
-						className="w-8 h-8 text-kumo-brand"
+						className="w-8 h-8 text-kumo-link"
 						fill="none"
 						stroke="currentColor"
 						viewBox="0 0 24 24"
@@ -43,40 +55,75 @@ function RegisterStep({ inviteData, token }: RegisterStepProps) {
 						/>
 					</svg>
 				</div>
-				<h2 className="text-xl font-semibold">You've been invited!</h2>
+				<h2 className="text-xl font-semibold">{t`You've been invited!`}</h2>
 				<p className="text-kumo-subtle mt-2">
-					You'll be joining as{" "}
-					<span className="font-medium text-kumo-default">{inviteData.roleName}</span>
+					<Trans>
+						You'll be joining as{" "}
+						<span className="font-medium text-kumo-default">{inviteData.roleName}</span>
+					</Trans>
 				</p>
 			</div>
 
-			<Input label="Email" value={inviteData.email} disabled className="bg-kumo-tint" />
+			<Input
+				dir="ltr"
+				label={t`Email`}
+				value={inviteData.email}
+				disabled
+				className="bg-kumo-tint"
+			/>
 
 			<Input
-				label="Your name (optional)"
+				label={t`Your name (optional)`}
 				type="text"
 				value={name}
 				onChange={(e) => setName(e.target.value)}
-				placeholder="Jane Doe"
+				placeholder={t`Jane Doe`}
 				autoComplete="name"
 				autoFocus
 			/>
 
 			<div className="pt-4 border-t">
-				<h3 className="text-sm font-medium mb-3">Create your passkey</h3>
-				<p className="text-sm text-kumo-subtle mb-4">
-					Passkeys are a secure, passwordless way to sign in using your device's biometrics, PIN, or
-					security key.
-				</p>
-
 				<PasskeyRegistration
-					optionsEndpoint="/_emdash/api/auth/invite/register-options"
-					verifyEndpoint="/_emdash/api/auth/invite/complete"
+					optionsEndpoint={INVITE_OPTIONS_PATH}
+					verifyEndpoint={INVITE_COMPLETE_PATH}
 					onSuccess={handleInviteSuccess}
-					buttonText="Create Account"
 					additionalData={{ token, name: name || undefined }}
+					showEducation
+					showSuccessStep
+					successButtonText={t`Open the dashboard`}
+					onSuccessReady={() => setPasskeyComplete(true)}
 				/>
 			</div>
+
+			{!passkeyComplete && buttonProviders.length > 0 && (
+				<>
+					{/* Divider */}
+					<div className="relative">
+						<div className="absolute inset-0 flex items-center">
+							<span className="w-full border-t" />
+						</div>
+						<div className="relative flex justify-center text-xs uppercase">
+							<span className="bg-kumo-base px-2 text-kumo-subtle">{t`Or continue with`}</span>
+						</div>
+					</div>
+
+					{/* Accept the invite via an OAuth provider. The button carries the
+					    invite token; the callback only completes the invite when the
+					    provider-verified email matches the invited address. */}
+					<div
+						className={`grid gap-3 ${buttonProviders.length === 1 ? "grid-cols-1" : "grid-cols-2"}`}
+					>
+						{buttonProviders.map((provider) => {
+							const Btn = provider.LoginButton!;
+							return (
+								<div key={provider.id}>
+									<Btn inviteToken={token} />
+								</div>
+							);
+						})}
+					</div>
+				</>
+			)}
 		</div>
 	);
 }
@@ -87,6 +134,7 @@ interface ErrorStepProps {
 }
 
 function ErrorStep({ message, code }: ErrorStepProps) {
+	const { t } = useLingui();
 	return (
 		<div className="space-y-6 text-center">
 			<div className="inline-flex items-center justify-center w-16 h-16 rounded-full bg-kumo-danger/10 mx-auto">
@@ -108,31 +156,29 @@ function ErrorStep({ message, code }: ErrorStepProps) {
 			<div>
 				<h2 className="text-xl font-semibold text-kumo-danger">
 					{code === "TOKEN_EXPIRED"
-						? "Invite expired"
+						? t`Invite expired`
 						: code === "INVALID_TOKEN"
-							? "Invalid invite link"
+							? t`Invalid invite link`
 							: code === "USER_EXISTS"
-								? "Account already exists"
-								: "Something went wrong"}
+								? t`Account already exists`
+								: t`Something went wrong`}
 				</h2>
 				<p className="text-kumo-subtle mt-2">{message}</p>
 			</div>
 
 			<div className="space-y-2">
 				{code === "USER_EXISTS" ? (
-					<Link to="/login">
-						<Button className="w-full">Sign in instead</Button>
-					</Link>
+					<RouterLinkButton to="/login" className="w-full">{t`Sign in instead`}</RouterLinkButton>
 				) : (
 					<>
 						<p className="text-sm text-kumo-subtle">
-							Please ask your administrator to send a new invite.
+							{t`Please ask your administrator to send a new invite.`}
 						</p>
-						<Link to="/login">
-							<Button variant="ghost" className="w-full">
-								Back to login
-							</Button>
-						</Link>
+						<RouterLinkButton
+							to="/login"
+							variant="ghost"
+							className="w-full"
+						>{t`Back to login`}</RouterLinkButton>
 					</>
 				)}
 			</div>
@@ -141,6 +187,8 @@ function ErrorStep({ message, code }: ErrorStepProps) {
 }
 
 export function InviteAcceptPage() {
+	const { t } = useLingui();
+	const { logo: brandLogo, siteName: brandSiteName } = useAdminBranding();
 	const { token: urlToken } = useSearch({ strict: false });
 	const [step, setStep] = React.useState<InviteStep>("verify");
 	const [error, setError] = React.useState<string | undefined>();
@@ -151,7 +199,7 @@ export function InviteAcceptPage() {
 
 	React.useEffect(() => {
 		if (!urlToken) {
-			setError("No invite token provided");
+			setError(t`No invite token provided`);
 			setStep("error");
 			setIsLoading(false);
 			return;
@@ -186,7 +234,7 @@ export function InviteAcceptPage() {
 			<div className="min-h-screen flex items-center justify-center bg-kumo-base">
 				<div className="text-center">
 					<Loader />
-					<p className="mt-4 text-kumo-subtle">Verifying your invite...</p>
+					<p className="mt-4 text-kumo-subtle">{t`Verifying your invite...`}</p>
 				</div>
 			</div>
 		);
@@ -196,10 +244,10 @@ export function InviteAcceptPage() {
 		<div className="min-h-screen flex items-center justify-center bg-kumo-base p-4">
 			<div className="w-full max-w-md">
 				<div className="text-center mb-8">
-					<LogoLockup className="h-10 mx-auto mb-2" />
+					<BrandLogo logoUrl={brandLogo} siteName={brandSiteName} className="h-10 mx-auto mb-2" />
 					<h1 className="text-2xl font-semibold text-kumo-default">
-						{step === "register" && "Accept Invite"}
-						{step === "error" && "Invite Error"}
+						{step === "register" && t`Accept Invite`}
+						{step === "error" && t`Invite Error`}
 					</h1>
 				</div>
 
@@ -209,7 +257,7 @@ export function InviteAcceptPage() {
 					)}
 
 					{step === "error" && (
-						<ErrorStep message={error ?? "An unknown error occurred"} code={errorCode} />
+						<ErrorStep message={error ?? t`An unknown error occurred`} code={errorCode} />
 					)}
 				</div>
 			</div>

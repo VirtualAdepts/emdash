@@ -8,14 +8,27 @@ import type { APIRoute } from "astro";
 
 export const prerender = false;
 
-import { createAuthorizationUrl, type OAuthConsumerConfig } from "@emdash-cms/auth";
+import {
+	createAuthorizationUrl,
+	isValidMicrosoftTenant,
+	type OAuthConsumerConfig,
+} from "@emdash-cms/auth";
 
-import { getPublicOrigin } from "#api/public-url.js";
-import { createOAuthStateStore } from "#auth/oauth-state-store.js";
+import { getSiteOrigin } from "#api/site-origin.js";
+import { publicOriginIsHttps, setAuthCookie } from "#auth/auth-cookie.js";
+import { getOAuthEnv } from "#auth/oauth-env.js";
+import {
+	createOAuthStateStore,
+	OAUTH_STATE_TTL_MS,
+	oauthStateCookie,
+} from "#auth/oauth-state-store.js";
 
-type ProviderName = "github" | "google";
+type ProviderName = "github" | "google" | "microsoft";
 
-const VALID_PROVIDERS = new Set<string>(["github", "google"]);
+const VALID_PROVIDERS = new Set<string>(["github", "google", "microsoft"]);
+
+/** Invite tokens are base64url; clamp shape and length before persisting to state. */
+const INVITE_TOKEN_REGEX = /^[A-Za-z0-9_-]{1,256}$/;
 
 function isValidProvider(provider: string): provider is ProviderName {
 	return VALID_PROVIDERS.has(provider);
@@ -64,57 +77,111 @@ function getOAuthConfig(env: Record<string, unknown>): OAuthConsumerConfig["prov
 		};
 	}
 
+	// Microsoft
+	const microsoftClientId = envString(
+		env,
+		"EMDASH_OAUTH_MICROSOFT_CLIENT_ID",
+		"MICROSOFT_CLIENT_ID",
+	);
+	const microsoftClientSecret = envString(
+		env,
+		"EMDASH_OAUTH_MICROSOFT_CLIENT_SECRET",
+		"MICROSOFT_CLIENT_SECRET",
+	);
+	const microsoftTenant = envString(env, "EMDASH_OAUTH_MICROSOFT_TENANT_ID", "MICROSOFT_TENANT_ID");
+	if (
+		microsoftClientId &&
+		microsoftClientSecret &&
+		microsoftTenant &&
+		isValidMicrosoftTenant(microsoftTenant)
+	) {
+		providers.microsoft = {
+			clientId: microsoftClientId,
+			clientSecret: microsoftClientSecret,
+			tenant: microsoftTenant,
+		};
+	}
+
 	return providers;
 }
 
-export const GET: APIRoute = async ({ params, request, locals, redirect }) => {
+export const GET: APIRoute = async ({ params, request, locals, cookies, redirect }) => {
 	const { emdash } = locals;
 	const provider = params.provider;
+
+	// Determine where to redirect errors (setup wizard or login page)
+	const referer = request.headers.get("referer") ?? "";
+	const errorRedirectBase = referer.includes("/setup")
+		? "/_emdash/admin/setup"
+		: "/_emdash/admin/login";
 
 	// Validate provider
 	if (!provider || !isValidProvider(provider)) {
 		return redirect(
-			`/_emdash/admin/login?error=invalid_provider&message=${encodeURIComponent("Invalid OAuth provider")}`,
+			`${errorRedirectBase}?error=invalid_provider&message=${encodeURIComponent("Invalid OAuth provider")}`,
 		);
 	}
 
 	if (!emdash?.db) {
 		return redirect(
-			`/_emdash/admin/login?error=server_error&message=${encodeURIComponent("Database not configured")}`,
+			`${errorRedirectBase}?error=server_error&message=${encodeURIComponent("Database not configured")}`,
 		);
 	}
 
 	try {
 		const url = new URL(request.url);
 
-		// Get OAuth providers from environment
-		// Access via locals.runtime for Cloudflare, or import.meta.env for Node
-		// eslint-disable-next-line typescript-eslint(no-unsafe-type-assertion) -- locals.runtime is injected by the Cloudflare adapter at runtime; not declared on App.Locals since the adapter is optional
-		const runtimeLocals = locals as unknown as { runtime?: { env?: Record<string, unknown> } };
-		// eslint-disable-next-line typescript-eslint(no-unsafe-type-assertion) -- import.meta.env is typed as ImportMetaEnv but we need Record<string, unknown> for getOAuthConfig
-		const env = runtimeLocals.runtime?.env ?? (import.meta.env as Record<string, unknown>);
+		// Astro 6 removed `Astro.locals.runtime.env` (reading it throws).
+		// Cloudflare bindings come from `virtual:emdash/env`. On Node that
+		// export is undefined; production reads `process.env`, and
+		// build-time `import.meta.env` is only a dev fallback.
+		const env = await getOAuthEnv();
 		const providers = getOAuthConfig(env);
 
 		if (!providers[provider]) {
+			const tenantHint =
+				provider === "microsoft"
+					? " Microsoft also needs EMDASH_OAUTH_MICROSOFT_TENANT_ID or MICROSOFT_TENANT_ID: a directory (tenant) ID, or common, organizations or consumers."
+					: "";
 			return redirect(
-				`/_emdash/admin/login?error=provider_not_configured&message=${encodeURIComponent(`OAuth provider ${provider} is not configured`)}`,
+				`${errorRedirectBase}?error=provider_not_configured&message=${encodeURIComponent(`OAuth provider ${provider} is not configured. Set either EMDASH_OAUTH_${provider.toUpperCase()}_CLIENT_ID and EMDASH_OAUTH_${provider.toUpperCase()}_CLIENT_SECRET, or ${provider.toUpperCase()}_CLIENT_ID and ${provider.toUpperCase()}_CLIENT_SECRET.${tenantHint}`)}`,
 			);
 		}
 
+		const publicOrigin = getSiteOrigin(url, emdash?.config);
 		const config: OAuthConsumerConfig = {
-			baseUrl: `${getPublicOrigin(url, emdash?.config)}/_emdash`,
+			baseUrl: `${publicOrigin}/_emdash`,
 			providers,
 		};
 
 		const stateStore = createOAuthStateStore(emdash.db);
 
-		const { url: authUrl } = await createAuthorizationUrl(config, provider, stateStore);
+		// When the flow starts from an invite link, carry the invite token so the
+		// callback can complete the invite for a matching, verified email. Validate
+		// its shape/length first: this endpoint is unauthenticated, so we avoid
+		// persisting arbitrary or oversized values into the short-lived state store.
+		const rawInvite = url.searchParams.get("invite");
+		const inviteToken = rawInvite && INVITE_TOKEN_REGEX.test(rawInvite) ? rawInvite : undefined;
+
+		const { url: authUrl, state } = await createAuthorizationUrl(config, provider, stateStore, {
+			inviteToken,
+		});
+
+		const stateCookie = oauthStateCookie(state);
+		if (!stateCookie) throw new Error("Unexpected OAuth state format");
+		setAuthCookie(
+			cookies,
+			stateCookie,
+			publicOriginIsHttps(url, emdash?.config),
+			state,
+			OAUTH_STATE_TTL_MS / 1000,
+		);
 
 		return redirect(authUrl);
 	} catch (error) {
 		console.error("OAuth initiation error:", error);
 		return redirect(
-			`/_emdash/admin/login?error=oauth_error&message=${encodeURIComponent("Failed to start OAuth flow. Please try again.")}`,
+			`${errorRedirectBase}?error=oauth_error&message=${encodeURIComponent("Failed to start OAuth flow. Please try again.")}`,
 		);
 	}
 };

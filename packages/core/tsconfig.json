@@ -16,6 +16,9 @@
 		"src/astro/**",
 		"src/components/**",
 		"src/preview/**",
-		"src/ui.ts"
+		"src/ui.ts",
+		"src/ui-hooks.ts",
+		"src/ui-comments.ts",
+		"src/auth/providers/*-admin.tsx"
 	]
 }

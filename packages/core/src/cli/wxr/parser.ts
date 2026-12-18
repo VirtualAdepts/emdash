@@ -75,7 +75,256 @@ export interface WxrPost {
 	tags: string[];
 	/** Custom taxonomy assignments beyond categories/tags */
 	customTaxonomies?: Map<string, string[]>;
+	/**
+	 * Display labels for per-item category/tag/custom-taxonomy assignments,
+	 * captured from `<category domain="..." nicename="...">Label</category>`
+	 * text content. Used by the importer to back-fill term labels when a
+	 * `<wp:category>` or `<wp:tag>` block wasn't present at the top of the
+	 * WXR (older / hand-edited exports). Keyed by
+	 * `${normalisedTaxonomy}\u0000${slug}` so categories and tags don't
+	 * collide.
+	 */
+	taxonomyLabels?: Map<string, string>;
 	meta: Map<string, string>;
+	/**
+	 * BCP 47 locale code extracted from a detected multilingual plugin
+	 * (WPML's `_icl_lang_code` or Polylang's per-post language taxonomy).
+	 * Absent when no per-post locale could be determined.
+	 */
+	locale?: string;
+	/**
+	 * Source-side translation group ID extracted from a detected multilingual
+	 * plugin (WPML's `trid` / `_icl_translation_id`, or a synthesized id derived
+	 * from Polylang's `_translations` meta). Posts sharing a `translationGroup`
+	 * are translations of one another. The string is opaque -- consumers use it
+	 * only as a key to link posts.
+	 */
+	translationGroup?: string;
+}
+
+/**
+ * WPML stores per-post language in postmeta as `_icl_lang_code`. The shared
+ * translation id is `trid` (this is the group ID -- every translation of the
+ * same content shares it). `_icl_translation_id` exists on some exports too
+ * but is a per-translation row id from `wp_icl_translations`, NOT the group
+ * id, so it must NOT be used as the group key. We accept it only when `trid`
+ * is absent and trust the export to be internally consistent (the only case
+ * where that's reasonable is single-post exports with no real grouping).
+ *
+ * See `wpml_element_trid` in the WPML hook docs: "the ID of the translation
+ * group".
+ */
+const WPML_LOCALE_META_KEYS = ["_icl_lang_code"] as const;
+const WPML_TRID_META_KEYS = ["trid", "_icl_translation_id"] as const;
+
+/**
+ * Polylang records a post's language as its `language` term, in
+ * `customTaxonomies.language`. The term's slug is the language code that
+ * Polylang's translation maps use, so posts and terms share one set of codes.
+ * `_locale` meta, which Polylang itself doesn't write, is read only when a
+ * post has no `language` term. Translation grouping is a serialized PHP map
+ * of `{ lang_code => post_id }`, in the description of the post's
+ * `post_translations` term or, in exports from Polylang before 1.2, in
+ * `_translations` meta; we synthesize a stable group key from the sorted IDs
+ * so every member of the group resolves to the same string.
+ */
+const POLYLANG_LOCALE_META_KEY = "_locale";
+const POLYLANG_TRANSLATIONS_META_KEY = "_translations";
+const POLYLANG_LANG_TAXONOMY = "language";
+const POLYLANG_POST_TRANSLATIONS_TAXONOMY = "post_translations";
+
+/**
+ * Read the scalar values of a PHP-serialized value in order: string payloads
+ * and integer literals. Structure (`a:N:{`, `}`, `;`) and other types are
+ * skipped, so Polylang's flat `{ lang_code => id }` map
+ *
+ *   a:2:{s:2:"en";i:1;s:2:"ar";i:7;}
+ *
+ * comes out as `["en", 1, "ar", 7]`.
+ *
+ * Naïve `/i:(\d+);/g` would also match `i:N;` literals embedded INSIDE
+ * string values (e.g. `s:11:"i:42;hello";`). We walk the serialized blob
+ * token-by-token instead.
+ *
+ * PHP serializes `s:LEN:"..."` with LEN counted in BYTES, not characters
+ * (UTF-8 byte length). JS string positions are UTF-16 code units, so we
+ * encode to bytes via `TextEncoder` and walk byte offsets. Single-byte-only
+ * inputs (the common case for Polylang's maps, which only store ASCII locale
+ * codes) take the same path; the encoder is cheap.
+ */
+function phpSerializedScalars(serialized: string): Array<string | number> {
+	// Operate on the UTF-8 byte view so `s:LEN:` advances the right number
+	// of bytes when the payload contains multibyte characters.
+	const encoder = new TextEncoder();
+	const bytes = encoder.encode(serialized);
+	const decoder = new TextDecoder("utf-8");
+
+	const scalars: Array<string | number> = [];
+	let i = 0;
+	const n = bytes.length;
+	const CHAR_S = 0x73; // 's'
+	const CHAR_I = 0x69; // 'i'
+	const CHAR_COLON = 0x3a; // ':'
+	const CHAR_SEMI = 0x3b; // ';'
+	const CHAR_QUOTE = 0x22; // '"'
+
+	const indexOf = (byte: number, from: number): number => {
+		for (let k = from; k < n; k++) {
+			if (bytes[k] === byte) return k;
+		}
+		return -1;
+	};
+
+	while (i < n) {
+		const ch = bytes[i];
+		if (ch === CHAR_S && bytes[i + 1] === CHAR_COLON) {
+			// s:LEN:"...";  — read the entire string value: the LEN digits,
+			// the opening quote, the payload of exactly LEN bytes, the
+			// closing quote, and the trailing semicolon.
+			const lenStart = i + 2;
+			const lenEnd = indexOf(CHAR_COLON, lenStart);
+			if (lenEnd === -1) break;
+			const lenText = decoder.decode(bytes.slice(lenStart, lenEnd));
+			const len = Number.parseInt(lenText, 10);
+			if (!Number.isFinite(len) || len < 0) {
+				i = lenEnd + 1;
+				continue;
+			}
+			// lenEnd+1 should be `"`. Defensively check before advancing
+			// over the payload -- a malformed input shouldn't crash the
+			// import; just skip past this token.
+			if (bytes[lenEnd + 1] !== CHAR_QUOTE) {
+				i = lenEnd + 1;
+				continue;
+			}
+			const payloadStart = lenEnd + 2;
+			const afterPayload = payloadStart + len;
+			scalars.push(decoder.decode(bytes.slice(payloadStart, afterPayload)));
+			// afterPayload should point at the closing `"`; +2 past `";`.
+			i = afterPayload + 2;
+			continue;
+		}
+		if (ch === CHAR_I && bytes[i + 1] === CHAR_COLON) {
+			const valStart = i + 2;
+			const valEnd = indexOf(CHAR_SEMI, valStart);
+			if (valEnd === -1) break;
+			const idText = decoder.decode(bytes.slice(valStart, valEnd));
+			const id = Number.parseInt(idText, 10);
+			if (Number.isFinite(id)) scalars.push(id);
+			i = valEnd + 1;
+			continue;
+		}
+		// Any other token (a:LEN:{...}, b:0;, N;, {, }, :, ;, etc.) -- just
+		// advance one byte. We only care about strings and integer literals;
+		// everything else is structural.
+		i++;
+	}
+	return scalars;
+}
+
+/**
+ * Derive a translation group key from Polylang's `{ lang_code => post_id }`
+ * map, serialized as `_translations` meta or as a `post_translations` term's
+ * description. We don't need to round-trip the PHP value -- we just need a
+ * stable key shared by every translation of the same content. Concatenating
+ * the sorted IDs gives us exactly that: every post in the group derives the
+ * same key from its own copy of the map.
+ */
+function polylangTranslationGroupFromMeta(serialized: string): string | undefined {
+	const ids = phpSerializedScalars(serialized).filter(
+		(value): value is number => typeof value === "number",
+	);
+	if (ids.length === 0) return undefined;
+	const sorted = [...new Set(ids)].toSorted((a, b) => a - b);
+	return `pll:${sorted.join(",")}`;
+}
+
+/**
+ * Read Polylang's `{ lang_code => id }` translation map, as serialized in the
+ * description of a `post_translations` or `term_translations` term.
+ */
+export function parsePolylangTranslations(serialized: string): Map<string, number> {
+	const scalars = phpSerializedScalars(serialized);
+	const translations = new Map<string, number>();
+	for (let i = 0; i < scalars.length; i++) {
+		const lang = scalars[i];
+		const id = scalars[i + 1];
+		if (typeof lang === "string" && typeof id === "number") {
+			translations.set(lang, id);
+			i++;
+		}
+	}
+	return translations;
+}
+
+/**
+ * Give posts without `_translations` meta the translation group that Polylang
+ * records in its `post_translations` taxonomy, which is where a plain export
+ * keeps it. The group term's description holds the same `{ lang_code =>
+ * post_id }` map as that meta, so both sources give a group the same key.
+ * Posts whose group term is missing, as in an export of posts only, stay
+ * unlinked: such an export has no term translations either, and linked
+ * translations would share the terms of one language.
+ */
+function promotePolylangPostTranslations(data: WxrData): void {
+	const groupBySlug = new Map<string, string>();
+	for (const term of data.terms) {
+		if (term.taxonomy !== POLYLANG_POST_TRANSLATIONS_TAXONOMY || !term.description) continue;
+		const group = polylangTranslationGroupFromMeta(term.description);
+		if (group) groupBySlug.set(term.slug, group);
+	}
+	for (const post of data.posts) {
+		if (post.translationGroup) continue;
+		const slug = post.customTaxonomies?.get(POLYLANG_POST_TRANSLATIONS_TAXONOMY)?.[0];
+		const group = slug && groupBySlug.get(slug);
+		if (group) post.translationGroup = group;
+	}
+}
+
+/**
+ * Promote multilingual-plugin metadata from `post.meta` and
+ * `post.customTaxonomies` into `post.locale` / `post.translationGroup`.
+ *
+ * Called once per `<item>` after all of its `<wp:postmeta>` and per-item
+ * `<category>` entries have been parsed. Safe to call on posts that have no
+ * multilingual metadata -- it's a no-op in that case.
+ *
+ * WPML wins over Polylang when both are present (they shouldn't co-exist on
+ * the same site, but defensive precedence avoids ambiguity).
+ */
+function promoteI18nMetadata(post: WxrPost): void {
+	// WPML
+	for (const key of WPML_LOCALE_META_KEYS) {
+		const value = post.meta.get(key);
+		if (value) {
+			post.locale = value;
+			break;
+		}
+	}
+	for (const key of WPML_TRID_META_KEYS) {
+		const value = post.meta.get(key);
+		if (value) {
+			post.translationGroup = `wpml:${value}`;
+			break;
+		}
+	}
+
+	// Polylang fallbacks (only fill what WPML didn't already provide). The
+	// `language` term's nicename is the language code (e.g. "en", "ar").
+	if (!post.locale) {
+		const pllLocale =
+			post.customTaxonomies?.get(POLYLANG_LANG_TAXONOMY)?.[0] ||
+			post.meta.get(POLYLANG_LOCALE_META_KEY);
+		if (pllLocale) post.locale = pllLocale;
+	}
+
+	if (!post.translationGroup) {
+		const pllTranslations = post.meta.get(POLYLANG_TRANSLATIONS_META_KEY);
+		if (pllTranslations) {
+			const group = polylangTranslationGroupFromMeta(pllTranslations);
+			if (group) post.translationGroup = group;
+		}
+	}
 }
 
 export interface WxrAttachment {
@@ -83,6 +332,8 @@ export interface WxrAttachment {
 	title?: string;
 	url?: string;
 	postDate?: string;
+	/** WordPress stores an attachment's caption as its excerpt */
+	caption?: string;
 	meta: Map<string, string>;
 }
 
@@ -131,8 +382,8 @@ export interface WxrNavMenuItem {
 	menuId: number;
 	parentId?: number;
 	sortOrder: number;
-	type: "custom" | "post_type" | "taxonomy";
-	objectType?: string; // 'page', 'post', 'category'
+	type: "custom" | "post_type" | "post_type_archive" | "taxonomy";
+	objectType?: string; // 'page', 'post', 'category'; a post type archive's post type
 	objectId?: number;
 	url?: string;
 	title: string;
@@ -154,6 +405,32 @@ function attrStr(attr: string | { value: string } | undefined): string {
 	if (typeof attr === "string") return attr;
 	if (attr && typeof attr === "object" && "value" in attr) return attr.value;
 	return "";
+}
+
+/**
+ * Normalise a `<category domain="...">` value to the matching EmDash
+ * taxonomy name so per-item label captures can be retrieved later using
+ * the same key.
+ */
+function normaliseDomain(domain: string): string {
+	if (domain === "post_tag") return "tag";
+	return domain;
+}
+
+/**
+ * Persist the human label of a `<category>` text body keyed by the
+ * normalised `(taxonomy, slug)` pair. Skips trivial labels that equal the
+ * slug (no information vs. just storing the slug).
+ */
+function captureItemCategoryLabel(
+	item: WxrPost,
+	pair: { domain: string; nicename: string },
+	label: string,
+): void {
+	if (!label || label === pair.nicename) return;
+	if (!item.taxonomyLabels) item.taxonomyLabels = new Map();
+	const key = `${normaliseDomain(pair.domain)}\u0000${pair.nicename}`;
+	if (!item.taxonomyLabels.has(key)) item.taxonomyLabels.set(key, label);
 }
 
 /** Type guard for complete WxrTerm (all required fields present) */
@@ -194,11 +471,16 @@ export function parseWxr(stream: Readable): Promise<WxrData> {
 		let currentAuthor: WxrAuthor | null = null;
 		let currentTerm: Partial<WxrTerm> | null = null;
 		let currentMetaKey = "";
+		// Per-item category element currently open. Captured at opentag so
+		// we can pair the text body (the human label) with the slug when
+		// closetag fires. WXR per-item category elements look like:
+		//   <category domain="category" nicename="hello-world">Hello World</category>
+		let pendingItemCategory: { domain: string; nicename: string } | null = null;
 
 		// Track nav_menu_item posts for post-processing
 		const navMenuItemPosts: WxrPost[] = [];
 		// Track menu term IDs by slug for linking items to menus
-		const menuTermsBySlug = new Map<string, number>();
+		const menuTermsBySlug = new Map<string, WxrTerm>();
 
 		parser.on("opentag", (node) => {
 			const tagName = node.name.toLowerCase();
@@ -229,8 +511,10 @@ export function parseWxr(stream: Readable): Promise<WxrData> {
 				const nicename = attrStr(node.attributes.nicename);
 				if (domain === "category" && nicename) {
 					currentItem.categories.push(nicename);
+					pendingItemCategory = { domain, nicename };
 				} else if (domain === "post_tag" && nicename) {
 					currentItem.tags.push(nicename);
+					pendingItemCategory = { domain, nicename };
 				} else if (domain && nicename && domain !== "category" && domain !== "post_tag") {
 					// Custom taxonomy (including nav_menu)
 					if (!currentItem.customTaxonomies) {
@@ -239,6 +523,7 @@ export function parseWxr(stream: Readable): Promise<WxrData> {
 					const existing = currentItem.customTaxonomies.get(domain) || [];
 					existing.push(nicename);
 					currentItem.customTaxonomies.set(domain, existing);
+					pendingItemCategory = { domain, nicename };
 				}
 			}
 		});
@@ -369,9 +654,22 @@ export function parseWxr(stream: Readable): Promise<WxrData> {
 							};
 						}
 						break;
+					case "category":
+						// Per-item category text body = the human label for
+						// the term (`<category nicename="hello-world">Hello
+						// World</category>`). Backfilling from per-item
+						// elements (older / hand-edited exports without top-
+						// level `<wp:category>` blocks) lands the right label
+						// instead of slug-cased nonsense.
+						if (pendingItemCategory && text) {
+							captureItemCategoryLabel(currentItem, pendingItemCategory, text);
+						}
+						pendingItemCategory = null;
+						break;
 					case "item":
 						// End of item - categorize and store
 						if (currentAttachment) {
+							currentAttachment.caption = currentItem.excerpt || undefined;
 							data.attachments.push(currentAttachment);
 							currentAttachment = null;
 						} else if (currentItem.postType === "nav_menu_item") {
@@ -379,6 +677,10 @@ export function parseWxr(stream: Readable): Promise<WxrData> {
 							navMenuItemPosts.push(currentItem);
 							data.posts.push(currentItem);
 						} else if (currentItem.postType !== "attachment") {
+							// Promote multilingual plugin metadata before storing.
+							// All postmeta and per-item categories are parsed by the time
+							// the closing </item> tag fires, so it's safe to inspect them.
+							promoteI18nMetadata(currentItem);
 							// Store all non-attachment post types (posts, pages, custom post types)
 							data.posts.push(currentItem);
 						}
@@ -494,7 +796,7 @@ export function parseWxr(stream: Readable): Promise<WxrData> {
 							data.terms.push(currentTerm);
 							// Track nav_menu terms for building menus
 							if (currentTerm.taxonomy === "nav_menu") {
-								menuTermsBySlug.set(currentTerm.slug, currentTerm.id);
+								menuTermsBySlug.set(currentTerm.slug, currentTerm);
 							}
 						}
 						currentTerm = null;
@@ -513,6 +815,7 @@ export function parseWxr(stream: Readable): Promise<WxrData> {
 		parser.on("end", () => {
 			// Post-process nav_menu_item posts into structured menus
 			data.navMenus = buildNavMenus(navMenuItemPosts, menuTermsBySlug);
+			promotePolylangPostTranslations(data);
 			resolve(data);
 		});
 
@@ -551,11 +854,14 @@ export function parseWxrString(xml: string): Promise<WxrData> {
 		let currentAuthor: WxrAuthor | null = null;
 		let currentTerm: Partial<WxrTerm> | null = null;
 		let currentMetaKey = "";
+		// Per-item category element currently open (see streaming-parser
+		// counterpart above for rationale).
+		let pendingItemCategory: { domain: string; nicename: string } | null = null;
 
 		// Track nav_menu_item posts for post-processing
 		const navMenuItemPosts: WxrPost[] = [];
 		// Track menu term IDs by slug for linking items to menus
-		const menuTermsBySlug = new Map<string, number>();
+		const menuTermsBySlug = new Map<string, WxrTerm>();
 
 		parser.onopentag = (node) => {
 			const tag = node.name.toLowerCase();
@@ -586,8 +892,10 @@ export function parseWxrString(xml: string): Promise<WxrData> {
 				const nicename = attrStr(node.attributes.nicename);
 				if (domain === "category" && nicename) {
 					currentItem.categories.push(nicename);
+					pendingItemCategory = { domain, nicename };
 				} else if (domain === "post_tag" && nicename) {
 					currentItem.tags.push(nicename);
+					pendingItemCategory = { domain, nicename };
 				} else if (domain && nicename && domain !== "category" && domain !== "post_tag") {
 					// Custom taxonomy (including nav_menu)
 					if (!currentItem.customTaxonomies) {
@@ -596,6 +904,7 @@ export function parseWxrString(xml: string): Promise<WxrData> {
 					const existing = currentItem.customTaxonomies.get(domain) || [];
 					existing.push(nicename);
 					currentItem.customTaxonomies.set(domain, existing);
+					pendingItemCategory = { domain, nicename };
 				}
 			}
 		};
@@ -612,8 +921,8 @@ export function parseWxrString(xml: string): Promise<WxrData> {
 			const tag = tagName.toLowerCase();
 			const text = currentText.trim();
 
-			// Site metadata
-			if (currentPath.length === 2 && currentPath[0] === "rss") {
+			// Site metadata: the closing tag is still on the path (rss > channel > tag)
+			if (currentPath.length === 3 && currentPath[1] === "channel") {
 				switch (tag) {
 					case "title":
 						data.site.title = text;
@@ -705,7 +1014,7 @@ export function parseWxrString(xml: string): Promise<WxrData> {
 								title: currentItem.title,
 								url: currentItem.link,
 								postDate: currentItem.postDate,
-								meta: new Map(),
+								meta: currentItem.meta,
 							};
 						}
 						break;
@@ -728,9 +1037,18 @@ export function parseWxrString(xml: string): Promise<WxrData> {
 							currentItem.meta.set(currentMetaKey, text);
 						}
 						break;
+					case "category":
+						// Per-item category text body = human label. See
+						// streaming-parser counterpart for rationale.
+						if (pendingItemCategory && text) {
+							captureItemCategoryLabel(currentItem, pendingItemCategory, text);
+						}
+						pendingItemCategory = null;
+						break;
 					case "item":
 						// End of item - categorize and store
 						if (currentAttachment) {
+							currentAttachment.caption = currentItem.excerpt || undefined;
 							data.attachments.push(currentAttachment);
 							currentAttachment = null;
 						} else if (currentItem.postType === "nav_menu_item") {
@@ -738,6 +1056,10 @@ export function parseWxrString(xml: string): Promise<WxrData> {
 							navMenuItemPosts.push(currentItem);
 							data.posts.push(currentItem);
 						} else if (currentItem.postType !== "attachment") {
+							// Promote multilingual plugin metadata before storing.
+							// All postmeta and per-item categories are parsed by the time
+							// the closing </item> tag fires, so it's safe to inspect them.
+							promoteI18nMetadata(currentItem);
 							data.posts.push(currentItem);
 						}
 						currentItem = null;
@@ -852,7 +1174,7 @@ export function parseWxrString(xml: string): Promise<WxrData> {
 							data.terms.push(currentTerm);
 							// Track nav_menu terms for building menus
 							if (currentTerm.taxonomy === "nav_menu") {
-								menuTermsBySlug.set(currentTerm.slug, currentTerm.id);
+								menuTermsBySlug.set(currentTerm.slug, currentTerm);
 							}
 						}
 						currentTerm = null;
@@ -871,6 +1193,7 @@ export function parseWxrString(xml: string): Promise<WxrData> {
 		parser.onend = () => {
 			// Post-process nav_menu_item posts into structured menus
 			data.navMenus = buildNavMenus(navMenuItemPosts, menuTermsBySlug);
+			promotePolylangPostTranslations(data);
 			resolve(data);
 		};
 
@@ -884,7 +1207,7 @@ export function parseWxrString(xml: string): Promise<WxrData> {
  */
 function buildNavMenus(
 	navMenuItemPosts: WxrPost[],
-	menuTermsBySlug: Map<string, number>,
+	menuTermsBySlug: Map<string, WxrTerm>,
 ): WxrNavMenu[] {
 	// Group menu items by menu slug
 	const menuItemsByMenu = new Map<string, WxrPost[]>();
@@ -906,14 +1229,17 @@ function buildNavMenus(
 	const menus: WxrNavMenu[] = [];
 
 	for (const [menuSlug, posts] of menuItemsByMenu) {
-		const menuId = menuTermsBySlug.get(menuSlug) || 0;
+		const menuTerm = menuTermsBySlug.get(menuSlug);
+		const menuId = menuTerm?.id || 0;
 
 		// Convert posts to menu items
 		const items: WxrNavMenuItem[] = posts.map((post) => {
 			const meta = post.meta;
 			const menuItemTypeRaw = meta.get("_menu_item_type") || "custom";
 			const menuItemType: WxrNavMenuItem["type"] =
-				menuItemTypeRaw === "post_type" || menuItemTypeRaw === "taxonomy"
+				menuItemTypeRaw === "post_type" ||
+				menuItemTypeRaw === "post_type_archive" ||
+				menuItemTypeRaw === "taxonomy"
 					? menuItemTypeRaw
 					: "custom";
 			const objectType = meta.get("_menu_item_object");
@@ -954,13 +1280,12 @@ function buildNavMenus(
 		// Sort items by menu_order
 		items.sort((a, b) => a.sortOrder - b.sortOrder);
 
-		// Find the menu name from the terms
-		// For now, use the slug as both name and label; we could enhance this
-		// by looking up the actual term name from data.terms
+		// The menu keeps its slug as its name; the label is the name WordPress
+		// shows, from the menu's `nav_menu` term.
 		menus.push({
 			id: menuId,
 			name: menuSlug,
-			label: menuSlug, // Will be enhanced when we have term data
+			label: menuTerm?.name || menuSlug,
 			items,
 		});
 	}

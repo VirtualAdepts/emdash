@@ -26,6 +26,8 @@ import {
 } from "./hooks.js";
 import { PluginRouteRegistry, type RouteResult, type InvokeRouteOptions } from "./routes.js";
 import type {
+	ActorInfo,
+	ContentSaveHookDetails,
 	PluginDefinition,
 	ResolvedPlugin,
 	PluginStorageConfig,
@@ -62,6 +64,13 @@ export interface PluginManagerOptions {
 		filename: string,
 		contentType: string,
 	) => Promise<{ uploadUrl: string; mediaId: string }>;
+	/**
+	 * Pre-resolved list of trusted proxy header names for client-IP
+	 * resolution in plugin route handlers. Thread through from the runtime.
+	 */
+	trustedProxyHeaders?: string[];
+	/** Whether media uploads should generate server-side image placeholders. */
+	imagePlaceholders?: boolean;
 }
 
 /**
@@ -81,6 +90,8 @@ export class PluginManager {
 			db: options.db,
 			storage: options.storage,
 			getUploadUrl: options.getUploadUrl,
+			trustedProxyHeaders: options.trustedProxyHeaders,
+			imagePlaceholders: options.imagePlaceholders,
 		};
 	}
 
@@ -299,12 +310,25 @@ export class PluginManager {
 		content: Record<string, unknown>,
 		collection: string,
 		isNew: boolean,
+		id?: string,
+		actor?: ActorInfo,
+		details?: ContentSaveHookDetails,
+		fieldSlugs?: ReadonlySet<string>,
 	): Promise<{
 		content: Record<string, unknown>;
+		slug?: string;
 		results: HookResult<Record<string, unknown>>[];
 	}> {
 		this.ensureInitialized();
-		return this.hookPipeline!.runContentBeforeSave(content, collection, isNew);
+		return this.hookPipeline!.runContentBeforeSave(
+			content,
+			collection,
+			isNew,
+			id,
+			actor,
+			details,
+			fieldSlugs,
+		);
 	}
 
 	/**
@@ -314,9 +338,18 @@ export class PluginManager {
 		content: Record<string, unknown>,
 		collection: string,
 		isNew: boolean,
+		actor?: ActorInfo,
+		details?: ContentSaveHookDetails,
 	): Promise<HookResult<void>[]> {
 		this.ensureInitialized();
-		return this.hookPipeline!.runContentAfterSave(content, collection, isNew);
+		return this.hookPipeline!.runContentAfterSave(
+			content,
+			collection,
+			isNew,
+			actor,
+			undefined,
+			details,
+		);
 	}
 
 	/**
@@ -325,9 +358,10 @@ export class PluginManager {
 	async runContentBeforeDelete(
 		id: string,
 		collection: string,
+		actor?: ActorInfo,
 	): Promise<{ allowed: boolean; results: HookResult<boolean>[] }> {
 		this.ensureInitialized();
-		return this.hookPipeline!.runContentBeforeDelete(id, collection);
+		return this.hookPipeline!.runContentBeforeDelete(id, collection, actor);
 	}
 
 	/**
@@ -337,9 +371,10 @@ export class PluginManager {
 		id: string,
 		collection: string,
 		permanent: boolean,
+		actor?: ActorInfo,
 	): Promise<HookResult<void>[]> {
 		this.ensureInitialized();
-		return this.hookPipeline!.runContentAfterDelete(id, collection, permanent);
+		return this.hookPipeline!.runContentAfterDelete(id, collection, permanent, actor);
 	}
 
 	/**
@@ -348,9 +383,10 @@ export class PluginManager {
 	async runContentAfterPublish(
 		content: Record<string, unknown>,
 		collection: string,
+		actor?: ActorInfo,
 	): Promise<HookResult<void>[]> {
 		this.ensureInitialized();
-		return this.hookPipeline!.runContentAfterPublish(content, collection);
+		return this.hookPipeline!.runContentAfterPublish(content, collection, actor);
 	}
 
 	/**
@@ -359,9 +395,46 @@ export class PluginManager {
 	async runContentAfterUnpublish(
 		content: Record<string, unknown>,
 		collection: string,
+		actor?: ActorInfo,
 	): Promise<HookResult<void>[]> {
 		this.ensureInitialized();
-		return this.hookPipeline!.runContentAfterUnpublish(content, collection);
+		return this.hookPipeline!.runContentAfterUnpublish(content, collection, actor);
+	}
+
+	/**
+	 * Run content:afterRestore hooks across all active plugins
+	 */
+	async runContentAfterRestore(
+		content: Record<string, unknown>,
+		collection: string,
+		actor?: ActorInfo,
+	): Promise<HookResult<void>[]> {
+		this.ensureInitialized();
+		return this.hookPipeline!.runContentAfterRestore(content, collection, actor);
+	}
+
+	/**
+	 * Run content:afterSchedule hooks across all active plugins
+	 */
+	async runContentAfterSchedule(
+		content: Record<string, unknown>,
+		collection: string,
+		actor?: ActorInfo,
+	): Promise<HookResult<void>[]> {
+		this.ensureInitialized();
+		return this.hookPipeline!.runContentAfterSchedule(content, collection, actor);
+	}
+
+	/**
+	 * Run content:afterUnschedule hooks across all active plugins
+	 */
+	async runContentAfterUnschedule(
+		content: Record<string, unknown>,
+		collection: string,
+		actor?: ActorInfo,
+	): Promise<HookResult<void>[]> {
+		this.ensureInitialized();
+		return this.hookPipeline!.runContentAfterUnschedule(content, collection, actor);
 	}
 
 	/**
@@ -378,9 +451,9 @@ export class PluginManager {
 	/**
 	 * Run media:afterUpload hooks across all active plugins
 	 */
-	async runMediaAfterUpload(media: MediaItem): Promise<HookResult<void>[]> {
+	async runMediaAfterUpload(media: MediaItem, actor?: ActorInfo): Promise<HookResult<void>[]> {
 		this.ensureInitialized();
-		return this.hookPipeline!.runMediaAfterUpload(media);
+		return this.hookPipeline!.runMediaAfterUpload(media, actor);
 	}
 
 	/**
@@ -538,6 +611,7 @@ export class PluginManager {
 			pipeline: this.hookPipeline!,
 			isActive: (pluginId) => this.isActive(pluginId),
 			getOption: (key) => optionsRepo.get<string>(key),
+			getOptions: (keys) => optionsRepo.getMany<string>(keys),
 			setOption: (key, value) => optionsRepo.set(key, value),
 			deleteOption: async (key) => {
 				await optionsRepo.delete(key);

@@ -7,13 +7,29 @@ import { z } from "zod";
 export const createCommentBody = z
 	.object({
 		authorName: z.string().min(1).max(100),
-		authorEmail: z.string().email(),
+		authorEmail: z.email().max(254),
 		body: z.string().min(1).max(5000),
 		parentId: z.string().optional(),
 		/** Honeypot field — hidden in the form, filled only by bots */
 		website_url: z.string().optional(),
+		/**
+		 * Turnstile response token from the form widget. Verified
+		 * server-side when a Turnstile secret key is configured.
+		 * Turnstile tokens can be up to 2048 characters.
+		 */
+		turnstileToken: z.string().max(2048).optional(),
 	})
 	.meta({ id: "CreateCommentBody" });
+
+export const createReactionBody = z
+	.object({
+		commentId: z.string().min(1),
+		/** Reaction name. Positive-only ("like") by default; extensible. */
+		reaction: z.string().min(1).max(20).default("like"),
+		/** Honeypot field — hidden in the form, filled only by bots */
+		website_url: z.string().optional(),
+	})
+	.meta({ id: "CreateReactionBody" });
 
 export const commentStatusBody = z
 	.object({
@@ -33,8 +49,8 @@ export const commentListQuery = z
 		status: z.enum(["pending", "approved", "spam", "trash"]).optional(),
 		collection: z.string().optional(),
 		search: z.string().optional(),
-		limit: z.coerce.number().int().min(1).max(100).optional(),
-		cursor: z.string().optional(),
+		limit: z.coerce.number().int().min(1).max(100).optional().default(50),
+		cursor: z.string().max(2048).optional(),
 	})
 	.meta({ id: "CommentListQuery" });
 

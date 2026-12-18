@@ -9,6 +9,17 @@ import { z } from "zod";
  *  because setup runs before auth is configured. */
 const authenticatorTransport = z.enum(["usb", "nfc", "ble", "internal", "hybrid"]);
 
+/** New transports keep being added, so ignore ones we don't know instead of throwing. */
+const transports = z
+	.array(z.string())
+	.optional()
+	.transform((values) =>
+		values?.filter(
+			(value): value is z.infer<typeof authenticatorTransport> =>
+				authenticatorTransport.safeParse(value).success,
+		),
+	);
+
 const registrationCredential = z.object({
 	id: z.string(),
 	rawId: z.string(),
@@ -16,7 +27,7 @@ const registrationCredential = z.object({
 	response: z.object({
 		clientDataJSON: z.string(),
 		attestationObject: z.string(),
-		transports: z.array(authenticatorTransport).optional(),
+		transports,
 	}),
 	authenticatorAttachment: z.enum(["platform", "cross-platform"]).optional(),
 });
@@ -28,10 +39,18 @@ export const setupBody = z.object({
 });
 
 export const setupAdminBody = z.object({
-	email: z.string().email(),
+	email: z.email(),
 	name: z.string().optional(),
 });
 
 export const setupAdminVerifyBody = z.object({
 	credential: registrationCredential,
+});
+
+export const atprotoLoginBody = z.object({
+	handle: z.string().trim().min(1),
+});
+
+export const setupAtprotoAdminBody = z.object({
+	handle: z.string().trim().min(1),
 });

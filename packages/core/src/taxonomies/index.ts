@@ -1,149 +1,364 @@
 /**
- * Runtime API for taxonomies
+ * Runtime API for taxonomies.
  *
- * Provides functions to query taxonomy definitions and terms.
+ * All helpers are locale-aware. When a locale is not passed explicitly we fall
+ * back to the request context or the configured `defaultLocale` (see
+ * `i18n/resolve.ts`).
+ *
+ * Because `content_taxonomies.taxonomy_id` stores the translation_group (not a
+ * specific term id), and `entry_id` stores the content translation_group, one
+ * assignment resolves to the requested locale on both sides.
  */
 
-import type { Kysely } from "kysely";
-import { sql } from "kysely";
+import { sql, type Kysely } from "kysely";
 
+import { taxonomyTag } from "../cache/chrome-tags.js";
+import {
+	parseTaxonomyCollections,
+	selectTaxonomyDefs,
+} from "../database/repositories/taxonomy-def.js";
 import type { Database } from "../database/types.js";
-import { getDb } from "../loader.js";
-import { requestCached, setRequestCacheEntry } from "../request-cache.js";
+import { validateIdentifier } from "../database/validate.js";
+import { getI18nConfig, getLocaleChainRank, getLocaleCandidates } from "../i18n/config.js";
+import {
+	canonicalLocaleColumn,
+	localeMatches,
+	localeOrder,
+	storedLocaleOrder,
+} from "../i18n/query.js";
+import { resolveLocale, resolveLocaleChain } from "../i18n/resolve.js";
+import { getDb, resetTaxonomyNamesCache } from "../loader.js";
+import {
+	cachedQuery,
+	CacheNamespace,
+	contentCacheNamespaces,
+	invalidateTaxonomyObjectCache,
+	isObjectCacheActive,
+} from "../object-cache/index.js";
+import type { CacheHint } from "../query.js";
+import { peekRequestCache, requestCached, setRequestCacheEntry } from "../request-cache.js";
 import { getRequestContext } from "../request-context.js";
 import { chunks, SQL_BATCH_SIZE } from "../utils/chunks.js";
 import { isMissingTableError } from "../utils/db-errors.js";
+import {
+	createRevalidatingCache,
+	invalidateRevalidatingCache,
+	revalidatingCached,
+	type RevalidatingCache,
+} from "../utils/revalidating-cache.js";
+import { fetchVisibleTermCounts } from "./term-counts.js";
 import type { TaxonomyDef, TaxonomyTerm, TaxonomyTermRow } from "./types.js";
 
-/**
- * Worker-lifetime cache of "does any taxonomy term assignment exist?".
- *
- * `null` = not yet checked. Module-scoped because every anonymous request
- * in a D1 Sessions deployment gets a fresh session-bound Kysely, and keying
- * this on the Kysely instance made the probe miss on every single request.
- *
- * Requests that route to an isolated DB (playground / DO preview) bypass
- * this cache — see `hasAnyTermAssignments`.
- */
-let hasTermAssignmentsSingleton: boolean | null = null;
+export interface TaxonomyQueryOptions {
+	locale?: string;
+}
 
-/**
- * Invalidate the cached "has any term assignments" check.
- *
- * Called by admin routes after creating/deleting term assignments, updating
- * terms, or deleting taxonomies.
- */
+export interface TaxonomyTermsOptions extends TaxonomyQueryOptions {
+	/**
+	 * Populate each term's `count`. Counts aggregate the whole
+	 * `content_taxonomies` pivot against every declared collection, so callers
+	 * that don't render a count should opt out. Defaults to `true`.
+	 */
+	includeCounts?: boolean;
+}
+
+interface EntryTermRow {
+	entry_id: string;
+	id: string;
+	name: string;
+	slug: string;
+	label: string;
+	parent_id: string | null;
+	locale: string;
+	translation_group: string | null;
+}
+
+async function selectEntryTermRows(
+	db: Kysely<Database>,
+	collection: string,
+	entryIds: string[],
+	taxonomyName?: string,
+	locale?: string,
+): Promise<EntryTermRow[]> {
+	validateIdentifier(collection, "collection slug");
+	const tableName = `ec_${collection}`;
+	const defaultLocale = getI18nConfig()?.defaultLocale ?? "en";
+	const preferredMatch = locale
+		? localeMatches("exact_term.locale", locale)
+		: sql`${canonicalLocaleColumn("exact_term.locale")} = ${canonicalLocaleColumn("content.locale")}`;
+	const defaultMatch = localeMatches("default_term.locale", defaultLocale);
+	const hasAliases = Object.keys(getI18nConfig()?.localeAliases ?? {}).length > 0;
+	const result = await sql<EntryTermRow>`
+		SELECT content.id AS entry_id,
+			coalesce(exact_term.id, default_term.id) AS id,
+			coalesce(exact_term.name, default_term.name) AS name,
+			coalesce(exact_term.slug, default_term.slug) AS slug,
+			coalesce(exact_term.label, default_term.label) AS label,
+			coalesce(exact_term.parent_id, default_term.parent_id) AS parent_id,
+			coalesce(exact_term.locale, default_term.locale) AS locale,
+			coalesce(exact_term.translation_group, default_term.translation_group) AS translation_group
+		FROM ${sql.ref(tableName)} AS content
+		INNER JOIN content_taxonomies AS pivot
+			ON pivot.entry_id = content.translation_group
+			AND pivot.collection = ${collection}
+		LEFT JOIN taxonomies AS exact_term
+			ON exact_term.translation_group = pivot.taxonomy_id
+			AND ${preferredMatch}
+			${
+				hasAliases
+					? sql`AND exact_term.id = (
+				SELECT candidate.id FROM taxonomies AS candidate
+				WHERE candidate.translation_group = pivot.taxonomy_id
+					AND ${locale ? localeMatches("candidate.locale", locale) : sql`${canonicalLocaleColumn("candidate.locale")} = ${canonicalLocaleColumn("content.locale")}`}
+				ORDER BY ${locale ? localeOrder("candidate.locale", locale) : storedLocaleOrder("candidate.locale")}, candidate.id LIMIT 1
+			)`
+					: sql``
+			}
+		LEFT JOIN taxonomies AS default_term
+			ON default_term.translation_group = pivot.taxonomy_id
+			AND ${defaultMatch}
+			${
+				hasAliases
+					? sql`AND default_term.id = (
+				SELECT candidate.id FROM taxonomies AS candidate
+				WHERE candidate.translation_group = pivot.taxonomy_id
+					AND ${localeMatches("candidate.locale", defaultLocale)}
+				ORDER BY ${localeOrder("candidate.locale", defaultLocale)}, candidate.id LIMIT 1
+			)`
+					: sql``
+			}
+		WHERE content.id IN (${sql.join(entryIds.map((id) => sql`${id}`))})
+			AND coalesce(exact_term.id, default_term.id) IS NOT NULL
+			${taxonomyName ? sql`AND coalesce(exact_term.name, default_term.name) = ${taxonomyName}` : sql``}
+		ORDER BY coalesce(exact_term.label, default_term.label) ASC,
+			coalesce(exact_term.id, default_term.id) ASC
+	`.execute(db);
+	return result.rows;
+}
+
+/** Invalidate cached taxonomy term data and any content that hydrates terms. */
 export function invalidateTermCache(): void {
-	hasTermAssignmentsSingleton = null;
+	invalidateTaxonomyObjectCache();
 }
 
 /**
- * Check whether any row exists in content_taxonomies for the given DB.
- * Result is cached for the lifetime of the worker unless the request is
- * routed to an isolated DB, in which case the probe runs every time.
- *
- * Rethrows any error that is not a "missing table" error so callers see
- * real DB failures (permissions, connectivity, syntax) rather than
- * silently short-circuiting to "no terms". Pre-migration databases return
- * `false` without logging — the expected state before the table exists.
+ * Every locale's definition rows, revalidated in the background after 30 seconds.
+ * The optional object cache remains authoritative when configured; isolated
+ * databases bypass the isolate snapshot.
  */
-async function hasAnyTermAssignments(db: Kysely<Database>): Promise<boolean> {
-	const isolated = getRequestContext()?.dbIsIsolated === true;
-	if (!isolated && hasTermAssignmentsSingleton !== null) {
-		return hasTermAssignmentsSingleton;
-	}
+const TAXONOMY_DEFS_CACHE_KEY = Symbol.for("emdash:taxonomy-defs:swr");
+const taxonomyDefsStore = globalThis as Record<symbol, unknown>;
+const defsCache =
+	// eslint-disable-next-line typescript/no-unsafe-type-assertion -- globalThis singleton pattern
+	(taxonomyDefsStore[TAXONOMY_DEFS_CACHE_KEY] as RevalidatingCache<TaxonomyDef[]> | undefined) ??
+	(() => {
+		const c = createRevalidatingCache<TaxonomyDef[]>();
+		taxonomyDefsStore[TAXONOMY_DEFS_CACHE_KEY] = c;
+		return c;
+	})();
 
-	try {
-		const result = await sql<{ entry_id: string }>`
-			SELECT entry_id FROM content_taxonomies LIMIT 1
-		`.execute(db);
-		const value = result.rows.length > 0;
-		if (!isolated) hasTermAssignmentsSingleton = value;
-		return value;
-	} catch (error) {
-		if (isMissingTableError(error)) {
-			if (!isolated) hasTermAssignmentsSingleton = false;
-			return false;
+/**
+ * Invalidate the isolate-wide taxonomy-definitions cache (and the related
+ * loader taxonomy-names cache). Called from every taxonomy-def write path
+ * (`handleTaxonomyCreate`/`Update`/`Delete`, seed application). Other isolates
+ * pick up remote changes through background revalidation.
+ */
+export function invalidateTaxonomyDefsCache(): void {
+	invalidateRevalidatingCache(defsCache);
+	resetTaxonomyNamesCache();
+	invalidateTaxonomyObjectCache();
+}
+
+/** @internal Clear the isolate snapshot between test databases. */
+export function resetTaxonomyDefsCacheForTests(): void {
+	invalidateRevalidatingCache(defsCache);
+}
+
+/** Every locale's definition rows, straight from the database (no caching). */
+async function fetchTaxonomyDefRows(): Promise<TaxonomyDef[]> {
+	const db = await getDb();
+	const rows = await selectTaxonomyDefs(db)
+		.orderBy("d.name", "asc")
+		.orderBy("d.locale", "asc")
+		.execute();
+	return rows.map(rowToTaxonomyDef);
+}
+
+/**
+ * Resolve the definition rows through the isolate fallback cache, bypassing it
+ * for isolated databases.
+ */
+function loadTaxonomyDefRows(): Promise<TaxonomyDef[]> {
+	const context = getRequestContext();
+	if (context?.dbIsIsolated) return fetchTaxonomyDefRows();
+	return revalidatingCached(defsCache, fetchTaxonomyDefRows, (error) =>
+		console.error("[emdash:taxonomies] revalidating taxonomy definitions failed:", error),
+	);
+}
+
+/**
+ * Every locale's definition rows. Two-tier cache: per-request via
+ * `requestCached`, then the object cache when configured, else the isolate
+ * holder, so warm renders issue zero queries whatever locale they ask for.
+ */
+function getTaxonomyDefRows(): Promise<TaxonomyDef[]> {
+	return requestCached("taxonomy-def-rows", async () => {
+		if (await isObjectCacheActive()) {
+			return cachedQuery({
+				namespace: CacheNamespace.TAXONOMIES,
+				key: "defRows",
+				load: fetchTaxonomyDefRows,
+			});
 		}
-		// Don't cache unknown failures; let the next call retry.
-		throw error;
-	}
-}
-
-/**
- * Get all taxonomy definitions
- */
-export async function getTaxonomyDefs(): Promise<TaxonomyDef[]> {
-	return requestCached("taxonomy-defs:all", async () => {
-		const db = await getDb();
-
-		const rows = await db.selectFrom("_emdash_taxonomy_defs").selectAll().execute();
-
-		return rows.map((row) => ({
-			id: row.id,
-			name: row.name,
-			label: row.label,
-			labelSingular: row.label_singular ?? undefined,
-			hierarchical: row.hierarchical === 1,
-			collections: row.collections ? JSON.parse(row.collections) : [],
-		}));
+		return loadTaxonomyDefRows();
 	});
 }
 
 /**
- * Get a single taxonomy definition by name
+ * One definition per taxonomy, in the first locale of `chain` that has one.
+ * A taxonomy with no definition anywhere on the chain still resolves, to its
+ * default-locale row or else its lowest locale: its structure is the same in
+ * every locale, and only the label falls back.
  */
-export async function getTaxonomyDef(name: string): Promise<TaxonomyDef | null> {
-	const db = await getDb();
-
-	const row = await db
-		.selectFrom("_emdash_taxonomy_defs")
-		.selectAll()
-		.where("name", "=", name)
-		.executeTakeFirst();
-
-	if (!row) return null;
-
-	return {
-		id: row.id,
-		name: row.name,
-		label: row.label,
-		labelSingular: row.label_singular ?? undefined,
-		hierarchical: row.hierarchical === 1,
-		collections: row.collections ? JSON.parse(row.collections) : [],
-	};
+function resolveDefs(rows: readonly TaxonomyDef[], chain: readonly string[]): TaxonomyDef[] {
+	const defaultLocale = getI18nConfig()?.defaultLocale;
+	const preference = defaultLocale === undefined ? chain : [...chain, defaultLocale];
+	const byName = new Map<string, TaxonomyDef>();
+	for (const row of rows) {
+		const current = byName.get(row.name);
+		if (
+			!current ||
+			getLocaleChainRank(row.locale, preference) < getLocaleChainRank(current.locale, preference)
+		) {
+			byName.set(row.name, row);
+		}
+	}
+	return [...byName.values()];
 }
 
 /**
- * Get all terms for a taxonomy (as tree for hierarchical, flat for tags)
+ * Get every taxonomy definition, one per taxonomy, labelled for the active
+ * locale (see `resolveDefs` for the fallback).
  */
-export async function getTaxonomyTerms(taxonomyName: string): Promise<TaxonomyTerm[]> {
+export async function getTaxonomyDefs(options: TaxonomyQueryOptions = {}): Promise<TaxonomyDef[]> {
+	const chain = resolveLocaleChain(options.locale);
+	return requestCached(`taxonomy-defs:${chain.join(",")}`, async () =>
+		resolveDefs(await getTaxonomyDefRows(), chain),
+	);
+}
+
+/**
+ * Get a single taxonomy definition by name, labelled for the active locale.
+ * Resolves whenever the taxonomy is defined in any locale (see `resolveDefs`).
+ */
+export async function getTaxonomyDef(
+	name: string,
+	options: TaxonomyQueryOptions = {},
+): Promise<TaxonomyDef | null> {
+	const defs = await getTaxonomyDefs(options);
+	return defs.find((def) => def.name === name) ?? null;
+}
+
+/**
+ * Object-cache namespaces for values that embed visible term counts: the
+ * taxonomy epoch (term/assignment writes) plus each counted collection's
+ * content epoch, so publishing, unpublishing, or trashing an entry
+ * invalidates the cached count promptly. Both content namespace generations
+ * participate so rolling deployments preserve invalidation in either direction.
+ */
+function termCountNamespaces(collections: string[]): string[] {
+	return [
+		...[...new Set(collections)].flatMap((collection) => contentCacheNamespaces(collection)),
+		CacheNamespace.TAXONOMIES,
+	];
+}
+
+/**
+ * All terms of a taxonomy in a specific locale (flat for non-hierarchical,
+ * tree for hierarchical).
+ *
+ * The term list and the visible-entry counts are loaded and cached separately:
+ * the list depends only on term changes, while the counts additionally
+ * depend on every counted collection's content epoch and cost an aggregate over
+ * the whole assignment pivot. Callers that don't render counts pass
+ * `includeCounts: false` and skip that aggregate entirely, while still sharing
+ * the term list with callers that do.
+ */
+export async function getTaxonomyTerms(
+	taxonomyName: string,
+	options: TaxonomyTermsOptions = {},
+): Promise<TaxonomyTerm[]> {
+	const locale = resolveLocale(options.locale);
+	const def = await getTaxonomyDef(taxonomyName, options);
+	if (!def) return [];
+	if (options.includeCounts === false) return getTermList(def, locale);
+
+	// The two are independent, so run them concurrently to save a round trip.
+	const [terms, counts] = await Promise.all([
+		getTermList(def, locale),
+		getVisibleTermCounts(def.name, def.collections, locale),
+	]);
+	return withCounts(terms, counts);
+}
+
+/**
+ * Get all terms of a taxonomy with a Workers edge-cache hint.
+ *
+ * Use the returned `cacheHint` with `Astro.cache.set()` so pages that render
+ * a taxonomy facet can be purged automatically when taxonomy terms change.
+ */
+export async function getTaxonomyTermsWithCacheHint(
+	taxonomyName: string,
+	options: TaxonomyTermsOptions = {},
+): Promise<{ data: TaxonomyTerm[]; cacheHint: CacheHint }> {
+	const data = await getTaxonomyTerms(taxonomyName, options);
+	return { data, cacheHint: { tags: [taxonomyTag(taxonomyName)] } };
+}
+
+/** Terms without counts, under a namespace independent of assignment changes. */
+function getTermList(def: TaxonomyDef, locale: string | undefined): Promise<TaxonomyTerm[]> {
+	const localeKey = locale ?? "*";
+	return requestCached(`taxonomy-terms:${def.name}:${localeKey}`, () =>
+		cachedQuery({
+			namespace: CacheNamespace.TAXONOMY_TERMS,
+			key: `termList:${def.name}:${localeKey}`,
+			load: () => loadTaxonomyTerms(def, locale),
+		}),
+	);
+}
+
+/**
+ * Copy a term list with counts attached. Counts are keyed by translation_group
+ * (what the pivot stores) and are locale-independent. Rebuilds every node so
+ * the shared, cached count-free list is never mutated.
+ */
+function withCounts(terms: TaxonomyTerm[], counts: Map<string, number>): TaxonomyTerm[] {
+	return terms.map((term) => ({
+		...term,
+		count: counts.get(term.translationGroup ?? term.id) ?? 0,
+		children: withCounts(term.children, counts),
+	}));
+}
+
+async function loadTaxonomyTerms(
+	def: TaxonomyDef,
+	locale: string | undefined,
+): Promise<TaxonomyTerm[]> {
 	const db = await getDb();
 
-	// Get taxonomy definition to check if hierarchical
-	const def = await getTaxonomyDef(taxonomyName);
-	if (!def) return [];
-
-	// Get all terms for this taxonomy
-	const rows = await db
+	let termsQuery = db
 		.selectFrom("taxonomies")
 		.selectAll()
-		.where("name", "=", taxonomyName)
-		.orderBy("label", "asc")
-		.execute();
-
-	// Count entries for each term
-	const countsResult = await db
-		.selectFrom("content_taxonomies")
-		.select(["taxonomy_id"])
-		.select((eb) => eb.fn.count<number>("entry_id").as("count"))
-		.groupBy("taxonomy_id")
-		.execute();
-
-	const counts = new Map<string, number>();
-	for (const row of countsResult) {
-		counts.set(row.taxonomy_id, row.count);
+		.where("name", "=", def.name)
+		.orderBy("sort_order", "asc")
+		.orderBy("label", "asc");
+	if (locale !== undefined) {
+		termsQuery = termsQuery
+			.where(localeMatches("locale", locale))
+			.orderBy(localeOrder("locale", locale), "asc");
 	}
+
+	const rows = await termsQuery.execute();
 
 	const flatTerms: TaxonomyTermRow[] = rows.map((row) => ({
 		id: row.id,
@@ -152,62 +367,161 @@ export async function getTaxonomyTerms(taxonomyName: string): Promise<TaxonomyTe
 		label: row.label,
 		parent_id: row.parent_id,
 		data: row.data,
+		locale: row.locale,
+		translation_group: row.translation_group,
 	}));
 
-	// If hierarchical, build tree. Otherwise return flat
-	if (def.hierarchical) {
-		return buildTree(flatTerms, counts);
-	}
+	if (def.hierarchical) return buildTree(flatTerms);
 
 	return flatTerms.map((term) => ({
 		id: term.id,
 		name: term.name,
 		slug: term.slug,
 		label: term.label,
+		description: term.data ? JSON.parse(term.data).description : undefined,
 		children: [],
-		count: counts.get(term.id) ?? 0,
+		locale: term.locale,
+		translationGroup: term.translation_group,
 	}));
 }
 
 /**
- * Get a single term by taxonomy and slug
+ * Per-translation-group visible-usage counts for one taxonomy, in a single
+ * round-trip (see `fetchVisibleTermCounts`). The pivot identity is the
+ * translation group, while entry rows are scoped to the resolved locale.
+ * Request and object cache keys include that locale so translated views never
+ * reuse each other's visible counts.
  */
-export async function getTerm(taxonomyName: string, slug: string): Promise<TaxonomyTerm | null> {
+function getVisibleTermCounts(
+	taxonomyName: string,
+	collections: string[],
+	locale?: string,
+): Promise<Map<string, number>> {
+	// The collection scope is part of the key: a caller may pass a narrower
+	// scope. Identical inputs (the widget + term-page hot path) still share one
+	// entry.
+	const scope = [...new Set(collections)].toSorted().join(",");
+	const localeScope = locale ?? "*";
+	return requestCached(`taxonomy-term-counts:${taxonomyName}:${scope}:${localeScope}`, async () => {
+		// A Map is not JSON-representable — cache the entries, rebuild on read.
+		const entries = await cachedQuery({
+			namespace: termCountNamespaces(collections),
+			key: `termCounts:${taxonomyName}:${scope}:${localeScope}`,
+			load: async (): Promise<Array<[string, number]>> => {
+				const db = await getDb();
+				return [...(await fetchVisibleTermCounts(db, taxonomyName, collections, locale))];
+			},
+		});
+		return new Map(entries);
+	});
+}
+
+/**
+ * Get a single term by (taxonomy, slug). Honours the fallback chain — if the
+ * slug exists in a fallback locale, we return that row (useful for deep-linking
+ * to a term page when the translation is missing).
+ *
+ * The term row and its visible-entry count are loaded and cached separately: the
+ * row depends only on the taxonomy epoch, while the count adds an aggregate over
+ * the whole assignment pivot and every counted collection's content epoch. A
+ * caller that renders no count passes `includeCounts: false` and skips it.
+ */
+export async function getTerm(
+	taxonomyName: string,
+	slug: string,
+	options: TaxonomyTermsOptions = {},
+): Promise<TaxonomyTerm | null> {
+	const chain = resolveLocaleChain(options.locale);
+	const term = await getTermRow(taxonomyName, slug, chain);
+	if (!term) return null;
+	if (options.includeCounts === false) return term;
+
+	const collections = (await getTaxonomyDef(taxonomyName, options))?.collections ?? [];
+	const counts = await getVisibleTermCounts(taxonomyName, collections, chain[0] ?? term.locale);
+	return { ...term, count: counts.get(term.translationGroup ?? term.id) ?? 0 };
+}
+
+/** A single term with its children, without counts, under the taxonomy epoch. */
+function getTermRow(
+	taxonomyName: string,
+	slug: string,
+	chain: string[],
+): Promise<TaxonomyTerm | null> {
+	return cachedQuery({
+		namespace: CacheNamespace.TAXONOMIES,
+		key: `term:${taxonomyName}:${slug}:${chain.join(",")}`,
+		load: () => loadTerm(taxonomyName, slug, chain),
+	});
+}
+
+async function loadTerm(
+	taxonomyName: string,
+	slug: string,
+	chain: string[],
+): Promise<TaxonomyTerm | null> {
 	const db = await getDb();
 
-	const row = await db
-		.selectFrom("taxonomies")
-		.selectAll()
-		.where("name", "=", taxonomyName)
-		.where("slug", "=", slug)
-		.executeTakeFirst();
+	let row: Awaited<ReturnType<ReturnType<typeof selectTerm>["executeTakeFirst"]>>;
+	const selectTerm = () =>
+		db
+			.selectFrom("taxonomies")
+			.selectAll()
+			.where("name", "=", taxonomyName)
+			.where("slug", "=", slug);
+
+	if (chain.length === 0) {
+		row = await selectTerm().orderBy("locale", "asc").orderBy("id", "asc").executeTakeFirst();
+	} else {
+		let offset = 0;
+		const candidates = chain.flatMap((locale) => {
+			const values = getLocaleCandidates(locale);
+			const result = values.map((candidate, index) => ({ candidate, rank: offset + index }));
+			offset += values.length;
+			return result;
+		});
+		const chainOrder = sql<number>`CASE ${sql.join(
+			candidates.map(
+				({ candidate, rank }) =>
+					sql`WHEN lower(locale) = ${candidate.toLowerCase()} THEN ${sql.lit(rank)}`,
+			),
+			sql` `,
+		)} ELSE ${sql.lit(offset)} END`;
+		row = await selectTerm()
+			.where((eb) => eb.or(chain.map((locale) => localeMatches("locale", locale))))
+			.orderBy(chainOrder, "asc")
+			.orderBy(localeOrder("locale", chain[0]), "asc")
+			.orderBy("id", "asc")
+			.executeTakeFirst();
+	}
 
 	if (!row) return null;
 
-	// Get entry count
-	const countResult = await db
-		.selectFrom("content_taxonomies")
-		.select((eb) => eb.fn.count<number>("entry_id").as("count"))
-		.where("taxonomy_id", "=", row.id)
-		.executeTakeFirst();
-
-	const count = countResult?.count ?? 0;
-
-	// Get children if hierarchical
-	const childRows = await db
+	let childrenQuery = db
 		.selectFrom("taxonomies")
 		.selectAll()
-		.where("parent_id", "=", row.id)
-		.orderBy("label", "asc")
-		.execute();
+		// Children store the parent's translation_group in parent_id (not a row
+		// id), so a translated parent still owns its children in its own locale.
+		.where("parent_id", "=", row.translation_group ?? row.id)
+		.orderBy("sort_order", "asc")
+		.orderBy("label", "asc");
+	const termLocale = row.locale;
+	if (termLocale) {
+		childrenQuery = childrenQuery
+			.where(localeMatches("locale", termLocale))
+			.orderBy(localeOrder("locale", termLocale), "asc");
+	}
 
-	const children = childRows.map((child) => ({
+	const childRows = await childrenQuery.execute();
+
+	const children = childRows.map<TaxonomyTerm>((child) => ({
 		id: child.id,
 		name: child.name,
 		slug: child.slug,
 		label: child.label,
 		parentId: child.parent_id ?? undefined,
 		children: [],
+		locale: child.locale,
+		translationGroup: child.translation_group,
 	}));
 
 	return {
@@ -218,191 +532,223 @@ export async function getTerm(taxonomyName: string, slug: string): Promise<Taxon
 		parentId: row.parent_id ?? undefined,
 		description: row.data ? JSON.parse(row.data).description : undefined,
 		children,
-		count,
+		locale: row.locale,
+		translationGroup: row.translation_group,
 	};
 }
 
 /**
- * Get terms assigned to an entry
+ * Serve one taxonomy's terms for an entry from its primed wildcard key.
+ *
+ * `terms:C:E:*:L` is only ever set from an entry's complete term list (the
+ * folded content query, `getAllTermsForEntries`, or a wildcard
+ * `getEntryTerms` query), so a taxonomy absent from it has no terms on the
+ * entry. The fold primes per-taxonomy keys only for taxonomies present on the
+ * entry; without this, a post with no tags re-queries for its tags.
+ *
+ * Returns `undefined` when the wildcard key isn't primed. A rejected wildcard
+ * promise rejects here too; callers treat that as a cache miss.
+ */
+function peekTermsFromWildcard(
+	collection: string,
+	entryId: string,
+	taxonomyName: string,
+	localeKey: string,
+): Promise<TaxonomyTerm[]> | undefined {
+	return peekRequestCache<TaxonomyTerm[]>(`terms:${collection}:${entryId}:*:${localeKey}`)?.then(
+		(terms) => terms.filter((t) => t.name === taxonomyName),
+	);
+}
+
+/**
+ * Terms assigned to a content entry, resolved into the active locale and then
+ * the configured default locale.
  */
 export function getEntryTerms(
 	collection: string,
 	entryId: string,
 	taxonomyName?: string,
+	options: TaxonomyQueryOptions = {},
 ): Promise<TaxonomyTerm[]> {
-	return requestCached(`terms:${collection}:${entryId}:${taxonomyName ?? "*"}`, async () => {
-		const db = await getDb();
-
-		let query = db
-			.selectFrom("content_taxonomies")
-			.innerJoin("taxonomies", "taxonomies.id", "content_taxonomies.taxonomy_id")
-			.selectAll("taxonomies")
-			.where("content_taxonomies.collection", "=", collection)
-			.where("content_taxonomies.entry_id", "=", entryId);
-
-		if (taxonomyName) {
-			query = query.where("taxonomies.name", "=", taxonomyName);
-		}
-
-		const rows = await query.execute();
-
-		return rows.map((row) => ({
-			id: row.id,
-			name: row.name,
-			slug: row.slug,
-			label: row.label,
-			parentId: row.parent_id ?? undefined,
-			children: [],
-		}));
-	});
+	const locale = resolveLocale(options.locale);
+	const query = () =>
+		cachedQuery({
+			namespace: [...contentCacheNamespaces(collection), CacheNamespace.TAXONOMIES],
+			key: `entryTerms:${collection}:${entryId}:${taxonomyName ?? "*"}:${locale ?? "*"}`,
+			load: async () => {
+				const db = await getDb();
+				const rows = await selectEntryTermRows(db, collection, [entryId], taxonomyName, locale);
+				return rows.map<TaxonomyTerm>((row) => ({
+					id: row.id,
+					name: row.name,
+					slug: row.slug,
+					label: row.label,
+					parentId: row.parent_id ?? undefined,
+					children: [],
+					locale: row.locale,
+					translationGroup: row.translation_group,
+				}));
+			},
+		});
+	// requestCached short-circuits to values primed by getAllTermsForEntries
+	// during entry hydration (same key shape). On a warm content-cache hit
+	// hydration doesn't run, so the inner cachedQuery serves this from KV
+	// instead of falling through to D1 on every request.
+	return requestCached(
+		`terms:${collection}:${entryId}:${taxonomyName ?? "*"}:${locale ?? "*"}`,
+		() => {
+			const fromWildcard =
+				taxonomyName && peekTermsFromWildcard(collection, entryId, taxonomyName, locale ?? "*");
+			return fromWildcard ? fromWildcard.catch(query) : query();
+		},
+	);
 }
 
 /**
- * Get terms for multiple entries in a single query (batched API)
- *
- * This is more efficient than calling getEntryTerms for each entry
- * when you need terms for a list of entries.
- *
- * @param collection - The collection type (e.g., "posts")
- * @param entryIds - Array of entry IDs
- * @param taxonomyName - The taxonomy name (e.g., "categories")
- * @returns Map from entry ID to array of terms
+ * Terms for multiple entries of one taxonomy, single query.
  */
 export async function getTermsForEntries(
 	collection: string,
 	entryIds: string[],
 	taxonomyName: string,
+	options: TaxonomyQueryOptions = {},
 ): Promise<Map<string, TaxonomyTerm[]>> {
-	const result = new Map<string, TaxonomyTerm[]>();
-
-	// Initialize all entry IDs with empty arrays so callers can always
-	// expect the key to be present.
 	const uniqueIds = [...new Set(entryIds)];
-	for (const id of uniqueIds) {
-		result.set(id, []);
-	}
+	if (uniqueIds.length === 0) return new Map();
+	const locale = resolveLocale(options.locale);
+	const localeKey = locale ?? "*";
 
-	if (uniqueIds.length === 0) {
-		return result;
-	}
+	// The query result is a Map, which JSON can't represent — cache it as an
+	// array of [entryId, terms] pairs and rebuild the Map on read.
+	const load = async (): Promise<Array<[string, TaxonomyTerm[]]>> => {
+		const result = new Map<string, TaxonomyTerm[]>();
+		for (const id of uniqueIds) result.set(id, []);
 
-	const db = await getDb();
-
-	// Skip the query entirely when no assignments exist anywhere.
-	if (!(await hasAnyTermAssignments(db))) {
-		return result;
-	}
-
-	// Chunk the IN clause so we stay below D1's ~100 bound-parameter limit
-	// (and equivalent limits on other dialects). Matches getContentBylinesMany.
-	for (const chunk of chunks(uniqueIds, SQL_BATCH_SIZE)) {
-		const rows = await db
-			.selectFrom("content_taxonomies")
-			.innerJoin("taxonomies", "taxonomies.id", "content_taxonomies.taxonomy_id")
-			.select([
-				"content_taxonomies.entry_id",
-				"taxonomies.id",
-				"taxonomies.name",
-				"taxonomies.slug",
-				"taxonomies.label",
-				"taxonomies.parent_id",
-			])
-			.where("content_taxonomies.collection", "=", collection)
-			.where("content_taxonomies.entry_id", "in", chunk)
-			.where("taxonomies.name", "=", taxonomyName)
-			.execute();
-
-		for (const row of rows) {
-			const entryId = row.entry_id;
-			const term: TaxonomyTerm = {
-				id: row.id,
-				name: row.name,
-				slug: row.slug,
-				label: row.label,
-				parentId: row.parent_id ?? undefined,
-				children: [],
-			};
-
-			const terms = result.get(entryId);
-			if (terms) {
-				terms.push(term);
+		// Entry-term hydration (getAllTermsForEntries -> primeEntryTermsCache)
+		// seeds the per-entry cache under the same key getEntryTerms uses:
+		// `terms:${collection}:${entryId}:${taxonomyName}:${localeKey}`, storing a
+		// TaxonomyTerm[] (including `[]` for entries with no terms). Satisfy those
+		// from cache, falling back to the entry's primed wildcard key, and run the
+		// batched query only for the ids that missed both.
+		const missedIds: string[] = [];
+		type CacheRead = { id: string; terms: TaxonomyTerm[] } | { id: string; miss: true };
+		const cacheReads: Array<Promise<CacheRead>> = [];
+		for (const id of uniqueIds) {
+			const cached =
+				peekRequestCache<TaxonomyTerm[]>(
+					`terms:${collection}:${id}:${taxonomyName}:${localeKey}`,
+				) ?? peekTermsFromWildcard(collection, id, taxonomyName, localeKey);
+			if (cached) {
+				// A peeked promise can reject (e.g. a sibling getEntryTerms hit a
+				// missing table). Treat a rejection as a cache miss so the batched
+				// query path -- and its isMissingTableError guard below -- still runs,
+				// rather than propagating an uncaught error.
+				cacheReads.push(
+					cached.then(
+						(terms): CacheRead => ({ id, terms }),
+						(): CacheRead => ({ id, miss: true }),
+					),
+				);
+			} else {
+				missedIds.push(id);
 			}
 		}
-	}
+		for (const read of await Promise.all(cacheReads)) {
+			if ("miss" in read) {
+				missedIds.push(read.id);
+				continue;
+			}
+			// Return a private copy. The cached array and its term objects are shared
+			// with getEntryTerms/getAllTermsForEntries (primeEntryTermsCache stores
+			// the same references), so a caller that mutates the result -- sorting in
+			// place, pushing into `children` -- must not poison the cache. The
+			// pre-cache implementation always returned freshly built arrays.
+			result.set(
+				read.id,
+				read.terms.map((t) => ({ ...t, children: [...t.children] })),
+			);
+		}
 
-	return result;
+		if (missedIds.length === 0) return [...result.entries()];
+
+		const db = await getDb();
+		for (const chunk of chunks(missedIds, SQL_BATCH_SIZE)) {
+			let rows;
+			try {
+				rows = await selectEntryTermRows(db, collection, chunk, taxonomyName, locale);
+			} catch (error) {
+				if (isMissingTableError(error)) return [...result.entries()];
+				throw error;
+			}
+
+			for (const row of rows) {
+				const term: TaxonomyTerm = {
+					id: row.id,
+					name: row.name,
+					slug: row.slug,
+					label: row.label,
+					parentId: row.parent_id ?? undefined,
+					children: [],
+					locale: row.locale,
+					translationGroup: row.translation_group,
+				};
+				const terms = result.get(row.entry_id);
+				if (terms) terms.push(term);
+			}
+		}
+
+		return [...result.entries()];
+	};
+
+	// Key on the sorted unique ids. Bound the key length: very large batches
+	// (rare; they come from collection hydration, already served by the content
+	// cache) bypass the object cache rather than blow past KV's key limit.
+	const idKey = uniqueIds.toSorted().join(",");
+	const pairs =
+		idKey.length <= 256
+			? await cachedQuery({
+					namespace: [...contentCacheNamespaces(collection), CacheNamespace.TAXONOMIES],
+					key: `termsForEntries:${collection}:${taxonomyName}:${locale ?? "*"}:${idKey}`,
+					load,
+				})
+			: await load();
+
+	return new Map(pairs);
 }
 
 /**
- * Batch-fetch terms for multiple entries across ALL taxonomies in a single query.
- *
- * Returns a Map keyed by entry ID, where each value is a Record keyed by
- * taxonomy name with the matching terms as an array. Used by
- * getEmDashCollection to eagerly hydrate `entry.data.terms` and avoid
- * the N+1 pattern that callers hit when they loop and call getEntryTerms.
- *
- * Includes a short-circuit: when no term assignments exist in the database,
- * returns an empty Map without issuing a query. The cache is invalidated
- * on term create/update/delete (see invalidateTermCache).
+ * Batch-fetch terms for multiple entries across ALL taxonomies in one query.
+ * Primes the request-cache for subsequent per-entry calls to `getEntryTerms`.
  */
 export async function getAllTermsForEntries(
 	collection: string,
 	entryIds: string[],
+	options: TaxonomyQueryOptions = {},
 ): Promise<Map<string, Record<string, TaxonomyTerm[]>>> {
 	const result = new Map<string, Record<string, TaxonomyTerm[]>>();
-
-	// Initialize unique entry IDs with empty objects so callers can always
-	// expect the key to be present. Deduping also reduces wasted bound
-	// parameters when a caller accidentally passes duplicates.
 	const uniqueIds = [...new Set(entryIds)];
-	for (const id of uniqueIds) {
-		result.set(id, {});
-	}
-
-	if (uniqueIds.length === 0) {
-		return result;
-	}
+	for (const id of uniqueIds) result.set(id, {});
+	if (uniqueIds.length === 0) return result;
 
 	const db = await getDb();
+	const locale = resolveLocale(options.locale);
+	const applicableTaxonomyNames = await getCollectionTaxonomyNames(collection, { locale });
 
-	// Look up which taxonomies apply to this collection. Used below to
-	// seed empty arrays for taxonomies the entry has no terms in — so
-	// callers (including the pre-populated getEntryTerms cache) get a
-	// deterministic `[]` back rather than a cache miss that triggers a DB
-	// round-trip just to confirm "no terms".
-	const applicableTaxonomyNames = await getCollectionTaxonomyNames(collection);
-
-	// Skip the query entirely when no assignments exist anywhere, but still
-	// prime the cache with empty arrays so downstream getEntryTerms calls
-	// don't reach the DB for this collection.
-	if (!(await hasAnyTermAssignments(db))) {
-		for (const id of uniqueIds) {
-			primeEntryTermsCache(collection, id, {}, applicableTaxonomyNames);
-		}
-		return result;
-	}
-
-	// Chunk the IN clause to stay below D1's ~100 bound-parameter limit
-	// (and equivalent limits on other dialects). Matches getContentBylinesMany.
 	for (const chunk of chunks(uniqueIds, SQL_BATCH_SIZE)) {
-		const rows = await db
-			.selectFrom("content_taxonomies")
-			.innerJoin("taxonomies", "taxonomies.id", "content_taxonomies.taxonomy_id")
-			.select([
-				"content_taxonomies.entry_id",
-				"taxonomies.id",
-				"taxonomies.name",
-				"taxonomies.slug",
-				"taxonomies.label",
-				"taxonomies.parent_id",
-			])
-			.where("content_taxonomies.collection", "=", collection)
-			.where("content_taxonomies.entry_id", "in", chunk)
-			.orderBy("taxonomies.label", "asc")
-			.execute();
+		let rows;
+		try {
+			rows = await selectEntryTermRows(db, collection, chunk, undefined, locale);
+		} catch (error) {
+			if (isMissingTableError(error)) {
+				for (const id of uniqueIds) {
+					primeEntryTermsCache(collection, id, {}, applicableTaxonomyNames, locale);
+				}
+				return result;
+			}
+			throw error;
+		}
 
 		for (const row of rows) {
-			const entryId = row.entry_id;
 			const term: TaxonomyTerm = {
 				id: row.id,
 				name: row.name,
@@ -410,25 +756,19 @@ export async function getAllTermsForEntries(
 				label: row.label,
 				parentId: row.parent_id ?? undefined,
 				children: [],
+				locale: row.locale,
+				translationGroup: row.translation_group,
 			};
-
-			const byTaxonomy = result.get(entryId);
+			const byTaxonomy = result.get(row.entry_id);
 			if (!byTaxonomy) continue;
 			const existing = byTaxonomy[row.name];
-			if (existing) {
-				existing.push(term);
-			} else {
-				byTaxonomy[row.name] = [term];
-			}
+			if (existing) existing.push(term);
+			else byTaxonomy[row.name] = [term];
 		}
 	}
 
-	// Prime the request-scoped cache so legacy callers of getEntryTerms
-	// (which still work per-entry) hit the in-memory cache instead of
-	// re-querying. This is what gives us the N+1 win in existing templates
-	// without requiring them to be rewritten.
 	for (const [entryId, byTaxonomy] of result) {
-		primeEntryTermsCache(collection, entryId, byTaxonomy, applicableTaxonomyNames);
+		primeEntryTermsCache(collection, entryId, byTaxonomy, applicableTaxonomyNames, locale);
 	}
 
 	return result;
@@ -440,9 +780,12 @@ export async function getAllTermsForEntries(
  *
  * Returns an empty list when taxonomies haven't been defined yet.
  */
-async function getCollectionTaxonomyNames(collection: string): Promise<string[]> {
+async function getCollectionTaxonomyNames(
+	collection: string,
+	options: TaxonomyQueryOptions,
+): Promise<string[]> {
 	try {
-		const defs = await getTaxonomyDefs();
+		const defs = await getTaxonomyDefs(options);
 		return defs.filter((d) => d.collections.includes(collection)).map((d) => d.name);
 	} catch (error) {
 		if (isMissingTableError(error)) return [];
@@ -467,54 +810,104 @@ function primeEntryTermsCache(
 	entryId: string,
 	byTaxonomy: Record<string, TaxonomyTerm[]>,
 	applicableTaxonomyNames: string[],
+	locale: string | undefined,
 ): void {
-	// Seed every applicable taxonomy with at least [] so
-	// getEntryTerms(collection, id, "tag") doesn't miss the cache when an
-	// entry has no tags.
+	const localeKey = locale ?? "*";
 	for (const name of applicableTaxonomyNames) {
-		setRequestCacheEntry(`terms:${collection}:${entryId}:${name}`, byTaxonomy[name] ?? []);
+		setRequestCacheEntry(
+			`terms:${collection}:${entryId}:${name}:${localeKey}`,
+			byTaxonomy[name] ?? [],
+		);
 	}
-	// Also seed individual names that show up in data but aren't listed
-	// as applicable (e.g. taxonomy reassigned to a different collection
-	// since the terms were written).
 	for (const [name, terms] of Object.entries(byTaxonomy)) {
-		setRequestCacheEntry(`terms:${collection}:${entryId}:${name}`, terms);
+		setRequestCacheEntry(`terms:${collection}:${entryId}:${name}:${localeKey}`, terms);
 	}
-	// Flattened `*` view — all terms across all taxonomies in one array.
 	const allTerms = Object.values(byTaxonomy).flat();
-	setRequestCacheEntry(`terms:${collection}:${entryId}:*`, allTerms);
+	setRequestCacheEntry(`terms:${collection}:${entryId}:*:${localeKey}`, allTerms);
 }
 
 /**
- * Get entries by term (wraps getEmDashCollection)
+ * Prime the per-entry request cache from terms that were folded into the
+ * content query (query.ts `hydrateEntryTerms` fast path), so subsequent
+ * `getEntryTerms` calls in the same render hit the cache instead of issuing an
+ * N+1 query. Seeds the wildcard key and one key per taxonomy present on the
+ * entry — purely from the folded data, with no DB lookup.
+ *
+ * Unlike `getAllTermsForEntries`, this deliberately does NOT seed `[]` for
+ * taxonomies that apply to the collection but have no rows on the entry: doing
+ * so would require a `getTaxonomyDefs` query, adding a round trip to every fold
+ * render. `getEntryTerms` and `getTermsForEntries` answer an absent taxonomy
+ * from the wildcard key instead (`peekTermsFromWildcard`). Keeping the key shape
+ * here (rather than in query.ts) prevents the two from drifting.
+ */
+export function primeFoldedEntryTerms(
+	collection: string,
+	perEntry: Array<{ entryId: string; byTaxonomy: Record<string, TaxonomyTerm[]> }>,
+	options: TaxonomyQueryOptions = {},
+): void {
+	if (perEntry.length === 0) return;
+	const locale = resolveLocale(options.locale);
+	for (const { entryId, byTaxonomy } of perEntry) {
+		primeEntryTermsCache(collection, entryId, byTaxonomy, [], locale);
+	}
+}
+
+/**
+ * Get entries by term. Both the lookup (term slug in the active locale) and
+ * the content query respect the active locale.
  */
 export async function getEntriesByTerm(
 	collection: string,
 	taxonomyName: string,
 	termSlug: string,
+	options: TaxonomyQueryOptions = {},
 ): Promise<Array<{ id: string; data: Record<string, unknown> }>> {
 	const { getEmDashCollection } = await import("../query.js");
 
-	// Build options as the expected type — getEmDashCollection accepts
-	// a generic options object with `where` for filtering by taxonomy
-	const options: Record<string, unknown> = {
+	const queryOptions: Record<string, unknown> = {
 		where: { [taxonomyName]: termSlug },
 	};
-	const { entries } = await getEmDashCollection(collection, options);
-
+	if (options.locale !== undefined) queryOptions.locale = options.locale;
+	const { entries } = await getEmDashCollection(collection, queryOptions);
 	return entries;
+}
+
+function rowToTaxonomyDef(row: {
+	id: string;
+	name: string;
+	label: string;
+	label_singular: string | null;
+	hierarchical: number;
+	collections: string | null;
+	locale: string;
+	translation_group: string | null;
+}): TaxonomyDef {
+	return {
+		id: row.id,
+		name: row.name,
+		label: row.label,
+		labelSingular: row.label_singular ?? undefined,
+		hierarchical: row.hierarchical === 1,
+		collections: parseTaxonomyCollections(row.collections),
+		locale: row.locale,
+		translationGroup: row.translation_group,
+	};
 }
 
 /**
  * Build tree structure from flat terms
  */
-function buildTree(flatTerms: TaxonomyTermRow[], counts: Map<string, number>): TaxonomyTerm[] {
-	const map = new Map<string, TaxonomyTerm>();
+function buildTree(flatTerms: TaxonomyTermRow[]): TaxonomyTerm[] {
+	// parent_id holds the parent's translation_group, so link children by it.
+	// Key by (locale, group): a child's parent lives in the same locale, and an
+	// unfiltered set mixes locales whose translated siblings share a group —
+	// keying by group alone would collide and misattach children across locales.
+	const byLocaleGroup = new Map<string, TaxonomyTerm>();
+	const nodes: TaxonomyTerm[] = [];
 	const roots: TaxonomyTerm[] = [];
 
-	// First pass: create nodes
 	for (const term of flatTerms) {
-		map.set(term.id, {
+		const node: TaxonomyTerm = {
 			id: term.id,
 			name: term.name,
 			slug: term.slug,
@@ -522,16 +915,21 @@ function buildTree(flatTerms: TaxonomyTermRow[], counts: Map<string, number>): T
 			parentId: term.parent_id ?? undefined,
 			description: term.data ? JSON.parse(term.data).description : undefined,
 			children: [],
-			count: counts.get(term.id) ?? 0,
-		});
+			locale: term.locale,
+			translationGroup: term.translation_group,
+		};
+		byLocaleGroup.set(`${term.locale}::${term.translation_group ?? term.id}`, node);
+		nodes.push(node);
 	}
 
-	// Second pass: build tree
-	for (const term of map.values()) {
-		if (term.parentId && map.has(term.parentId)) {
-			map.get(term.parentId)!.children.push(term);
+	for (const node of nodes) {
+		const parent = node.parentId
+			? byLocaleGroup.get(`${node.locale}::${node.parentId}`)
+			: undefined;
+		if (parent) {
+			parent.children.push(node);
 		} else {
-			roots.push(term);
+			roots.push(node);
 		}
 	}
 

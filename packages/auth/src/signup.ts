@@ -25,6 +25,11 @@ export interface SignupConfig {
 	siteName: string;
 	/** Optional email sender. When omitted, signup verification cannot be sent. */
 	email?: EmailSendFn;
+	/**
+	 * Wait 100-250 ms before resolving when nothing is sent. Defaults to true.
+	 * Set to false when the call runs after the response has been sent.
+	 */
+	delayWhenUnsent?: boolean;
 }
 
 /**
@@ -66,7 +71,7 @@ export async function requestSignup(
 	const existing = await adapter.getUserByEmail(email);
 	if (existing) {
 		// Don't reveal that user exists - add delay to match successful path timing
-		await timingDelay();
+		if (config.delayWhenUnsent !== false) await timingDelay();
 		return;
 	}
 
@@ -74,7 +79,7 @@ export async function requestSignup(
 	const signup = await canSignup(adapter, email);
 	if (!signup) {
 		// Don't reveal that domain is not allowed - add delay to match successful path timing
-		await timingDelay();
+		if (config.delayWhenUnsent !== false) await timingDelay();
 		return;
 	}
 
@@ -90,8 +95,10 @@ export async function requestSignup(
 		expiresAt: new Date(Date.now() + TOKEN_EXPIRY_MS),
 	});
 
-	// Build verification URL
-	const url = new URL("/_emdash/api/auth/signup/verify", config.baseUrl);
+	// Build the verification URL pointing at the admin UI page, not the API
+	// endpoint: the page reads `?token=` and calls the API itself. Same shape
+	// as the invite link (see invite.ts).
+	const url = new URL(`${config.baseUrl}/admin/signup`);
 	url.searchParams.set("token", token);
 
 	// Send email
@@ -162,8 +169,7 @@ export async function completeSignup(
 ): Promise<User> {
 	const hash = hashToken(token);
 
-	// Validate token one more time
-	const authToken = await adapter.getToken(hash, "email_verify");
+	const authToken = await adapter.consumeToken(hash, "email_verify");
 	if (!authToken || authToken.expiresAt < new Date()) {
 		throw new SignupError("invalid_token", "Invalid or expired verification");
 	}
@@ -175,19 +181,21 @@ export async function completeSignup(
 	// Check user doesn't already exist
 	const existing = await adapter.getUserByEmail(authToken.email);
 	if (existing) {
-		await adapter.deleteToken(hash);
 		throw new SignupError("user_exists", "An account with this email already exists");
 	}
 
-	// Delete token (single-use)
-	await adapter.deleteToken(hash);
+	// The domain's settings may have changed since the token was sent.
+	const signup = await canSignup(adapter, authToken.email);
+	if (!signup) {
+		throw new SignupError("domain_not_allowed", "Signup is not allowed for this email domain");
+	}
 
 	// Create user
 	const user = await adapter.createUser({
 		email: authToken.email,
 		name: userData.name,
 		avatarUrl: userData.avatarUrl,
-		role: authToken.role,
+		role: signup.role < authToken.role ? signup.role : authToken.role,
 		emailVerified: true,
 	});
 

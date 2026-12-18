@@ -1,7 +1,7 @@
 #!/bin/bash
 #
 # Syncs agent skills and AGENTS.md into each template directory.
-# Creates .claude/skills symlink and CLAUDE.md symlink for Claude Code compatibility.
+# Creates the .claude/skills symlink used for skill discovery.
 #
 # Usage: ./scripts/sync-template-skills.sh
 #
@@ -12,6 +12,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(dirname "$SCRIPT_DIR")"
 SKILLS_DIR="$ROOT_DIR/skills"
 TEMPLATES_DIR="$ROOT_DIR/templates"
+AGENTS_BASE="$SCRIPT_DIR/agents-base.md"
 
 # Skills to sync into templates
 SKILLS=(
@@ -58,19 +59,29 @@ sync_skills() {
 	ln -s ../.agents/skills "$symlink"
 	echo "  Linked: .claude/skills -> ../.agents/skills"
 
-	# Copy AGENTS.md from starter template (canonical source for standalone sites)
-	local agents_md="$TEMPLATES_DIR/starter/AGENTS.md"
-	if [[ -f "$agents_md" ]]; then
-		cp "$agents_md" "$template_dir/AGENTS.md"
-		# Create CLAUDE.md symlink
-		local claude_md="$template_dir/CLAUDE.md"
-		if [[ -L "$claude_md" ]]; then
-			rm "$claude_md"
-		elif [[ -f "$claude_md" ]]; then
-			rm "$claude_md"
+	# Generate AGENTS.md = shared base + per-template body.
+	# Per-template body lives in AGENTS-template.md inside the template (or in the
+	# base variant for *-cloudflare templates, which don't carry their own body).
+	if [[ -f "$AGENTS_BASE" ]]; then
+		local template_body="$template_dir/AGENTS-template.md"
+		if [[ ! -f "$template_body" ]]; then
+			# Fall back to the base template body for *-cloudflare variants.
+			local base_name="${template_name%-cloudflare}"
+			if [[ "$base_name" != "$template_name" ]]; then
+				template_body="$TEMPLATES_DIR/$base_name/AGENTS-template.md"
+			fi
 		fi
-		ln -s AGENTS.md "$claude_md"
-		echo "  Copied: AGENTS.md + CLAUDE.md symlink"
+
+		if [[ -f "$template_body" ]]; then
+			cat "$AGENTS_BASE" > "$template_dir/AGENTS.md"
+			printf "\n" >> "$template_dir/AGENTS.md"
+			cat "$template_body" >> "$template_dir/AGENTS.md"
+			echo "  Generated: AGENTS.md (base + $(basename "$(dirname "$template_body")")/AGENTS-template.md)"
+		else
+			cp "$AGENTS_BASE" "$template_dir/AGENTS.md"
+			echo "  Generated: AGENTS.md (base only, no AGENTS-template.md)"
+		fi
+
 	fi
 }
 

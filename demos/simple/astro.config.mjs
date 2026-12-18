@@ -1,6 +1,7 @@
 import node from "@astrojs/node";
 import react from "@astrojs/react";
-import { auditLogPlugin } from "@emdash-cms/plugin-audit-log";
+import auditLog from "@emdash-cms/plugin-audit-log";
+import { mcpSmokePlugin } from "@emdash-cms/plugin-mcp-smoke";
 import { defineConfig, fontProviders } from "astro/config";
 import emdash, { local } from "emdash/astro";
 import { sqlite } from "emdash/db";
@@ -10,13 +11,6 @@ export default defineConfig({
 	adapter: node({
 		mode: "standalone",
 	}),
-	// Example: allowed domains for reverse proxy
-	// security: {
-	// 	allowedDomains: [
-	// 		{ hostname: "emdash.local", protocol: "http" },
-	// 		{ hostname: "emdash.local", protocol: "https" },
-	// 	],
-	// },
 	image: {
 		layout: "constrained",
 		responsiveStyles: true,
@@ -29,16 +23,14 @@ export default defineConfig({
 				directory: "./uploads",
 				baseUrl: "/_emdash/api/media/file",
 			}),
-			plugins: [auditLogPlugin()],
-			// HTTPS reverse proxy: uncomment so all origin-dependent features match browser
-			// siteUrl: "https://emdash.local:8443",
+			plugins: [auditLog, mcpSmokePlugin()],
 		}),
 	],
 	fonts: [
 		{
 			provider: fontProviders.google(),
 			name: "Inter",
-			cssVariable: "--font-sans",
+			cssVariable: "--font-body",
 			weights: [400, 500, 600, 700],
 			fallbacks: ["sans-serif"],
 		},
@@ -51,10 +43,4 @@ export default defineConfig({
 		},
 	],
 	devToolbar: { enabled: false },
-	// Example: allowed hosts for reverse proxy
-	// vite: {
-	// 	server: {
-	// 		allowedHosts: ["emdash.local"],
-	// 	},
-	// },
 });

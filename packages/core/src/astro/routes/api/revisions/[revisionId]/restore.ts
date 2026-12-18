@@ -2,22 +2,36 @@
  * Restore revision endpoint - injected by EmDash integration
  *
  * POST /_emdash/api/revisions/{revisionId}/restore - Restore revision
+ *
+ * Optional JSON body: { overrideLock?: boolean }
  */
 
 import type { APIRoute } from "astro";
 
-import { requireOwnerPerm } from "#api/authorize.js";
+import { requireOwnerPerm, requirePerm } from "#api/authorize.js";
 import { apiError, mapErrorStatus, unwrapResult } from "#api/error.js";
+import { claimEntryLockForWrite } from "#api/handlers/entry-lock.js";
+import { isParseError, parseOptionalBody } from "#api/parse.js";
+import { revisionRestoreBody } from "#api/schemas.js";
 
 export const prerender = false;
 
-export const POST: APIRoute = async ({ params, locals }) => {
+export const POST: APIRoute = async ({ params, request, locals }) => {
 	const { emdash, user } = locals;
 	const revisionId = params.revisionId!;
+	const body = await parseOptionalBody(request, revisionRestoreBody, {});
+	if (isParseError(body)) return body;
 
-	if (!emdash?.handleRevisionRestore || !emdash?.handleRevisionGet || !emdash?.handleContentGet) {
+	if (
+		!emdash?.handleRevisionRestore ||
+		!emdash?.handleRevisionGet ||
+		!emdash?.handleContentGetById
+	) {
 		return apiError("NOT_CONFIGURED", "EmDash not configured", 500);
 	}
+
+	const roleDenied = requirePerm(user, "content:edit_own");
+	if (roleDenied) return roleDenied;
 
 	// Fetch the revision to discover which content entry it belongs to
 	const revision = await emdash.handleRevisionGet(revisionId);
@@ -37,7 +51,7 @@ export const POST: APIRoute = async ({ params, locals }) => {
 	}
 
 	// Fetch the content entry to check ownership
-	const existing = await emdash.handleContentGet(collection, entryId);
+	const existing = await emdash.handleContentGetById(collection, entryId);
 	if (!existing.success) {
 		return apiError(
 			existing.error?.code ?? "UNKNOWN_ERROR",
@@ -52,7 +66,16 @@ export const POST: APIRoute = async ({ params, locals }) => {
 	const denied = requireOwnerPerm(user, authorId, "content:edit_own", "content:edit_any");
 	if (denied) return denied;
 
-	const result = await emdash.handleRevisionRestore(revisionId, user!.id);
+	const refusal = await claimEntryLockForWrite(emdash.db, collection, entryId, user!.id, {
+		override: body.overrideLock,
+	});
+	if (refusal) {
+		return apiError(refusal.code, refusal.message, mapErrorStatus(refusal.code), {
+			...refusal.details,
+		});
+	}
+
+	const result = await emdash.handleRevisionRestore(revisionId, user!.id, user!.role);
 
 	return unwrapResult(result);
 };

@@ -11,8 +11,10 @@
 
 import { Button, Input } from "@cloudflare/kumo";
 import type { Element } from "@emdash-cms/blocks";
+import type { MessageDescriptor } from "@lingui/core";
+import { msg } from "@lingui/core/macro";
+import { useLingui } from "@lingui/react/macro";
 import {
-	DotsSixVertical,
 	Trash,
 	Pencil,
 	X,
@@ -25,12 +27,15 @@ import {
 	Cube,
 	ListBullets,
 } from "@phosphor-icons/react";
-import { Node, mergeAttributes } from "@tiptap/core";
 import type { NodeViewProps } from "@tiptap/react";
 import { ReactNodeViewRenderer, NodeViewWrapper } from "@tiptap/react";
 import * as React from "react";
 
 import { cn } from "../../lib/utils";
+import { PluginBlockNode } from "../../portable-text/schema.js";
+import { PORTABLE_TEXT_BLOCK_ATTR } from "./portableTextIdentity.js";
+
+const EMPTY_REGISTRY = new Map<string, PluginBlockDef>();
 
 /**
  * Plugin block definition for slash commands
@@ -44,6 +49,10 @@ export interface PluginBlockDef {
 	placeholder?: string;
 	/** Block Kit form fields. If declared, replaces the simple URL input. */
 	fields?: Element[];
+	/**
+	 * Optional display category in the slash menu. Defaults to "Embeds" when omitted.
+	 */
+	category?: string;
 }
 
 // =============================================================================
@@ -59,9 +68,11 @@ export function registerPluginBlocks(
 	for (const block of blocks) {
 		registry.set(block.type, block);
 	}
-	const storage = editor.storage.pluginBlock as Record<string, unknown> | undefined;
+	const storage = editor.storage.pluginBlock;
 	if (storage) {
 		storage.registry = registry;
+		const listeners = storage.registryListeners as Set<() => void> | undefined;
+		listeners?.forEach((listener) => listener());
 	}
 }
 
@@ -69,8 +80,8 @@ export function registerPluginBlocks(
 function getRegistry(editor: {
 	storage: Record<string, Record<string, unknown>>;
 }): Map<string, PluginBlockDef> {
-	const storage = editor.storage.pluginBlock as Record<string, unknown> | undefined;
-	return (storage?.registry as Map<string, PluginBlockDef>) ?? new Map();
+	const storage = editor.storage.pluginBlock;
+	return (storage?.registry as Map<string, PluginBlockDef>) ?? EMPTY_REGISTRY;
 }
 
 /** Named icon map: icon key → React component */
@@ -101,7 +112,10 @@ function getEmbedMeta(
 	Icon: React.ComponentType<{ className?: string }>;
 	label: string;
 	color: string;
-	placeholder: string;
+	/** Plugin-supplied placeholder (rendered as-is, not translated). */
+	placeholder?: string;
+	/** Translated fallback when no plugin placeholder is supplied. */
+	placeholderFallback: MessageDescriptor;
 } {
 	const def = registry.get(blockType);
 	if (def) {
@@ -109,7 +123,8 @@ function getEmbedMeta(
 			Icon: resolveIcon(def.icon),
 			label: def.label,
 			color: "text-kumo-subtle",
-			placeholder: def.placeholder || "Enter URL...",
+			placeholder: def.placeholder,
+			placeholderFallback: msg`Enter URL...`,
 		};
 	}
 
@@ -118,7 +133,7 @@ function getEmbedMeta(
 		Icon: Cube,
 		label: blockType.charAt(0).toUpperCase() + blockType.slice(1),
 		color: "text-kumo-subtle",
-		placeholder: "Enter URL...",
+		placeholderFallback: msg`Enter URL...`,
 	};
 }
 
@@ -178,20 +193,40 @@ function PluginBlockNodeView({
 	editor,
 	getPos,
 }: NodeViewProps) {
+	const { t } = useLingui();
 	const blockType = typeof node.attrs.blockType === "string" ? node.attrs.blockType : "";
 	const id = typeof node.attrs.id === "string" ? node.attrs.id : "";
 	const data =
 		typeof node.attrs.data === "object" && node.attrs.data !== null
 			? (node.attrs.data as Record<string, unknown>)
 			: {};
-	const registry = getRegistry(
-		editor as unknown as { storage: Record<string, Record<string, unknown>> },
+	const registryEditor = editor as unknown as { storage: Record<string, Record<string, unknown>> };
+	const subscribe = React.useCallback(
+		(listener: () => void) => {
+			const listeners = registryEditor.storage.pluginBlock?.registryListeners as
+				| Set<() => void>
+				| undefined;
+			listeners?.add(listener);
+			return () => {
+				listeners?.delete(listener);
+			};
+		},
+		[registryEditor],
 	);
-	const { Icon, label, color, placeholder } = getEmbedMeta(blockType, registry);
+	const getSnapshot = React.useCallback(() => getRegistry(registryEditor), [registryEditor]);
+	const registry = React.useSyncExternalStore(subscribe, getSnapshot);
+	const { Icon, label, color, placeholder, placeholderFallback } = getEmbedMeta(
+		blockType,
+		registry,
+	);
 
 	// Check if this block type has fields defined in the registry
 	const blockDef = registry.get(blockType);
 	const hasFields = blockDef?.fields && blockDef.fields.length > 0;
+	const original = node.attrs[PORTABLE_TEXT_BLOCK_ATTR] as Record<string, unknown> | null;
+	const hasIdentity = !!id || typeof original?.id === "string" || typeof original?.url === "string";
+	const canEditUrl = blockDef ? !blockDef.fields : hasIdentity;
+	const canEdit = hasFields || canEditUrl;
 
 	const [isEditing, setIsEditing] = React.useState(false);
 	const [editValue, setEditValue] = React.useState(id || "");
@@ -206,7 +241,7 @@ function PluginBlockNodeView({
 	}, [isEditing, id]);
 
 	const handleSave = () => {
-		if (editValue.trim()) {
+		if (canEditUrl && editValue.trim()) {
 			updateAttributes({ id: editValue.trim() });
 		}
 		setIsEditing(false);
@@ -238,37 +273,23 @@ function PluginBlockNodeView({
 	const displayId = id
 		? getDisplayId(id, blockType)
 		: Object.values(data)
-				.filter((v) => typeof v === "string" && v.length > 0)
+				.filter(
+					(v): v is string | number =>
+						(typeof v === "string" && v.length > 0) ||
+						(typeof v === "number" && Number.isFinite(v)),
+				)
+				.map(String)
 				.join(", ") || blockType;
 
 	return (
 		<NodeViewWrapper
-			className={cn(
-				"plugin-block relative my-3",
-				selected && "ring-2 ring-kumo-brand ring-offset-2 rounded-lg",
-			)}
+			className="plugin-block relative my-4"
 			contentEditable={false}
 			data-drag-handle
 		>
 			<div className="relative group">
-				{/* Drag handle - appears in left gutter */}
-				<div
-					className={cn(
-						"absolute -start-8 top-1/2 -translate-y-1/2 opacity-0 group-hover:opacity-100 transition-opacity cursor-grab active:cursor-grabbing",
-						selected && "opacity-100",
-					)}
-					data-drag-handle
-				>
-					<DotsSixVertical className="h-5 w-5 text-kumo-subtle/50" />
-				</div>
-
 				{/* Main block content */}
-				<div
-					className={cn(
-						"rounded-lg border bg-kumo-base transition-colors",
-						selected ? "border-kumo-brand/50 bg-kumo-tint/30" : "hover:border-kumo-line",
-					)}
-				>
+				<div className="rounded-lg border bg-kumo-base">
 					{/* Header with icon, label, and actions */}
 					<div className="flex items-center gap-3 px-4 py-3">
 						{/* Icon */}
@@ -284,9 +305,15 @@ function PluginBlockNodeView({
 						{/* Label and ID */}
 						<div className="flex-1 min-w-0">
 							<div className="text-sm font-medium">{label}</div>
-							{!isEditing && (
-								<div className="text-xs text-kumo-subtle truncate font-mono">{displayId}</div>
-							)}
+							{!blockDef && !canEditUrl ? (
+								<p className="text-xs text-kumo-subtle">
+									{t`No editor is available for this block type. Its content is preserved.`}
+								</p>
+							) : !isEditing ? (
+								<div className="text-xs text-kumo-subtle truncate font-mono">
+									<bdi dir="ltr">{displayId}</bdi>
+								</div>
+							) : null}
 						</div>
 
 						{/* Action buttons - visible on hover or when selected */}
@@ -296,7 +323,7 @@ function PluginBlockNodeView({
 								selected ? "opacity-100" : "opacity-0 group-hover:opacity-100",
 							)}
 						>
-							{id && (
+							{canEdit && id && (
 								<>
 									<Button
 										type="button"
@@ -304,8 +331,8 @@ function PluginBlockNodeView({
 										shape="square"
 										className="h-8 w-8"
 										onClick={handleCopyUrl}
-										title="Copy URL"
-										aria-label="Copy URL"
+										title={t`Copy URL`}
+										aria-label={t`Copy URL`}
 									>
 										<Copy className="h-4 w-4" />
 									</Button>
@@ -315,53 +342,55 @@ function PluginBlockNodeView({
 										shape="square"
 										className="h-8 w-8"
 										onClick={handleOpenExternal}
-										title="Open in new tab"
-										aria-label="Open in new tab"
+										title={t`Open in new tab`}
+										aria-label={t`Open in new tab`}
 									>
 										<ArrowSquareOut className="h-4 w-4" />
 									</Button>
 								</>
 							)}
-							<Button
-								type="button"
-								variant="ghost"
-								shape="square"
-								className="h-8 w-8"
-								onClick={() => {
-									if (hasFields) {
-										// Open Block Kit modal via editor storage callback
-										const storage = (
-											editor.storage as unknown as Record<string, Record<string, unknown>>
-										).pluginBlock;
-										const onEdit = storage?.onEditBlock as
-											| ((attrs: {
-													blockType: string;
-													id: string;
-													data: Record<string, unknown>;
-													pos: number;
-											  }) => void)
-											| null;
-										if (onEdit) {
-											const pos = (typeof getPos === "function" ? getPos() : 0) ?? 0;
-											onEdit({ blockType, id, data, pos });
+							{canEdit && (
+								<Button
+									type="button"
+									variant="ghost"
+									shape="square"
+									className="h-8 w-8"
+									onClick={() => {
+										if (hasFields) {
+											// Open Block Kit modal via editor storage callback
+											const storage = (
+												editor.storage as unknown as Record<string, Record<string, unknown>>
+											).pluginBlock;
+											const onEdit = storage?.onEditBlock as
+												| ((attrs: {
+														blockType: string;
+														id: string;
+														data: Record<string, unknown>;
+														pos: number;
+												  }) => void)
+												| null;
+											if (onEdit) {
+												const pos = (typeof getPos === "function" ? getPos() : 0) ?? 0;
+												onEdit({ blockType, id, data, pos });
+											}
+										} else {
+											setIsEditing(true);
 										}
-									} else {
-										setIsEditing(true);
-									}
-								}}
-								title={hasFields ? "Edit" : "Edit URL"}
-								aria-label={hasFields ? "Edit" : "Edit URL"}
-							>
-								<Pencil className="h-4 w-4" />
-							</Button>
+									}}
+									title={hasFields ? t`Edit` : t`Edit URL`}
+									aria-label={hasFields ? t`Edit` : t`Edit URL`}
+								>
+									<Pencil className="h-4 w-4" />
+								</Button>
+							)}
 							<Button
 								type="button"
 								variant="ghost"
 								shape="square"
 								className="h-8 w-8 text-kumo-danger hover:text-kumo-danger hover:bg-kumo-danger/10"
 								onClick={() => deleteNode()}
-								title="Delete"
-								aria-label="Delete embed"
+								title={t`Delete`}
+								aria-label={t`Delete embed`}
 							>
 								<Trash className="h-4 w-4" />
 							</Button>
@@ -369,16 +398,17 @@ function PluginBlockNodeView({
 					</div>
 
 					{/* Inline URL editor - slides down when editing */}
-					{isEditing && (
+					{canEditUrl && isEditing && (
 						<div className="px-4 pb-3 pt-0">
 							<div className="flex gap-2">
 								<Input
+									dir="ltr"
 									ref={inputRef}
 									type="url"
 									value={editValue}
 									onChange={(e) => setEditValue(e.target.value)}
 									onKeyDown={handleKeyDown}
-									placeholder={placeholder}
+									placeholder={placeholder ?? t(placeholderFallback)}
 									className="flex-1 h-9 text-sm font-mono"
 								/>
 								<Button
@@ -387,8 +417,8 @@ function PluginBlockNodeView({
 									shape="square"
 									className="h-9 w-9"
 									onClick={handleCancel}
-									title="Cancel (Esc)"
-									aria-label="Cancel"
+									title={t`Cancel (Esc)`}
+									aria-label={t`Cancel`}
 								>
 									<X className="h-4 w-4" />
 								</Button>
@@ -398,8 +428,8 @@ function PluginBlockNodeView({
 									shape="square"
 									className="h-9 w-9"
 									onClick={handleSave}
-									title="Save (Enter)"
-									aria-label="Save"
+									title={t`Save (Enter)`}
+									aria-label={t`Save`}
 								>
 									<Check className="h-4 w-4" />
 								</Button>
@@ -415,35 +445,12 @@ function PluginBlockNodeView({
 /**
  * TipTap Node extension for plugin blocks (embeds)
  */
-export const PluginBlockExtension = Node.create({
-	name: "pluginBlock",
-	group: "block",
-	atom: true,
-	draggable: true,
-	selectable: true,
-
-	addAttributes() {
-		return {
-			blockType: {
-				default: null,
-			},
-			id: {
-				default: null,
-			},
-			data: {
-				default: {},
-				parseHTML: (el: HTMLElement) => JSON.parse(el.getAttribute("data-plugin-data") || "{}"),
-				renderHTML: (attrs: Record<string, unknown>) => ({
-					"data-plugin-data": JSON.stringify(attrs.data),
-				}),
-			},
-		};
-	},
-
+export const PluginBlockExtension = PluginBlockNode.extend({
 	addStorage() {
 		return {
 			/** Per-editor registry of plugin block definitions */
 			registry: new Map<string, PluginBlockDef>(),
+			registryListeners: new Set<() => void>(),
 			/** Callback set by PortableTextEditor to open the Block Kit modal for editing */
 			onEditBlock: null as
 				| ((attrs: {
@@ -454,18 +461,6 @@ export const PluginBlockExtension = Node.create({
 				  }) => void)
 				| null,
 		};
-	},
-
-	parseHTML() {
-		return [
-			{
-				tag: "div[data-plugin-block]",
-			},
-		];
-	},
-
-	renderHTML({ HTMLAttributes }) {
-		return ["div", mergeAttributes(HTMLAttributes, { "data-plugin-block": "" })];
 	},
 
 	addNodeView() {

@@ -1,0 +1,32 @@
+export {
+	MAX_TABLE_COLUMN_WIDTH,
+	MAX_TABLE_PASTE_CELLS,
+	MAX_TABLE_PASTE_COLUMNS,
+	MAX_TABLE_PASTE_ROWS,
+	MAX_TABLE_PASTE_TEXT_BYTES,
+	MAX_TABLE_REPAIRED_SLOTS,
+	MAX_TABLE_SPAN,
+	TABLE_CELL_MIN_WIDTH,
+	TABLE_COLUMN_WIDTH_STEP,
+	TABLE_RESIZE_HANDLE_WIDTH,
+	TABLE_RESIZE_TARGET_WIDTH,
+	UnsafePortableTextTableError,
+	createPortableTextTableCellMarkResolver,
+	getPortableTextTableCellMarkDefs,
+	getPortableTextTableColumnWidths,
+	isPortableTextTableInput,
+	normalizePortableTextTable,
+	portableTextTableToProseMirror,
+	proseMirrorTableToPortableText,
+} from "@emdash-cms/internal-utils/portable-text-table";
+
+export type {
+	PortableTextTableAlignment,
+	PortableTextTableBlock,
+	PortableTextTableCell,
+	PortableTextTableMarkDef,
+	PortableTextTableProseMirrorNode,
+	PortableTextTableRow,
+	PortableTextTableSpan,
+	UnsafePortableTextTableReason,
+} from "@emdash-cms/internal-utils/portable-text-table";

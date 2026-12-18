@@ -301,6 +301,14 @@
 				background: #3a2a1a;
 				color: var(--orange);
 			}
+			.region-sae {
+				background: #3a1a2a;
+				color: #f783ac;
+			}
+			.region-oce {
+				background: #1a3a32;
+				color: #20c997;
+			}
 
 			.loading {
 				text-align: center;
@@ -346,9 +354,31 @@
 				border: 2px solid var(--red);
 				background: transparent;
 			}
+
+			.agent-note {
+				display: none;
+			}
 		</style>
 	</head>
 	<body>
+		<div class="agent-note" aria-hidden="true">
+			EmDash Perf Monitor — HTTP API for agents (humans: use the dashboard below). Same origin, JSON
+			responses. Query these directly instead of scraping the rendered charts. GET /api/config — {
+			sites:[{id,label,targetUrl}], defaultSite, routes, regions:[{id,label}] }. Authoritative list
+			of valid site/route/region ids and their display labels. GET /api/summary?site=ID — latest
+			sample per route+region plus rolling 7-day averages: { site, latest:[…],
+			medians:[{route,region,median_cold,median_warm,count}], config }. GET
+			/api/chart?route=PATH&region=ID&site=ID&since=ISO8601[&bucket=day][&limit=N] — time series for
+			one route+region. Pass bucket=day for ranges beyond ~2 days: it returns one true-median point
+			per UTC day, so the window isn't truncated. Without bucket=day you get raw samples
+			newest-first capped at limit (default 200) — at 48 samples/day that only spans ~7-10 days
+			regardless of since. Response: { route, region, site,
+			data:[{timestamp,coldTtfbMs,warmTtfbMs,p95TtfbMs}], deployMarkers:[…] }. GET
+			/api/results?route=&region=&source=deploy|cron|manual&site=&since=ISO8601&limit=N — raw rows
+			newest-first; all filters optional; omit site to span every site. → { results:[…] }. POST
+			/api/trigger — JSON body, all optional { note, sha, prNumber, ephemeral, site }. Runs an
+			on-demand measurement (source=manual) and returns its summary.
+		</div>
 		<div class="container">
 			<header>
 				<h1>emdash perf</h1>
@@ -357,6 +387,10 @@
 			</header>
 
 			<div class="controls">
+				<div>
+					<label>Site</label>
+					<select id="site-select"></select>
+				</div>
 				<div>
 					<label>Route</label>
 					<select id="route-select"></select>
@@ -370,7 +404,9 @@
 				<div>
 					<label>Period</label>
 					<select id="period-select">
+						<option value="1h">1 hour</option>
 						<option value="24h">24 hours</option>
+						<option value="48h">48 hours</option>
 						<option value="7d" selected>7 days</option>
 						<option value="30d">30 days</option>
 						<option value="90d">90 days</option>
@@ -456,14 +492,15 @@
 				euw: "#4dabf7",
 				ape: "#b197fc",
 				aps: "#ff922b",
+				sae: "#f783ac",
+				oce: "#20c997",
 			};
 
-			const REGION_LABELS = {
-				use: "US East",
-				euw: "Europe West",
-				ape: "Asia Pacific East",
-				aps: "Asia Pacific South",
-			};
+			// Region display names come from /api/config so a new region added
+			// server-side appears without a client edit.
+			function regionLabel(id) {
+				return configData?.regions.find((r) => r.id === id)?.label || id;
+			}
 
 			let coldChart = null;
 			let warmChart = null;
@@ -478,8 +515,12 @@
 			function periodToSince(period) {
 				const now = new Date();
 				switch (period) {
+					case "1h":
+						return new Date(now - 60 * 60 * 1000).toISOString();
 					case "24h":
 						return new Date(now - 24 * 60 * 60 * 1000).toISOString();
+					case "48h":
+						return new Date(now - 48 * 60 * 60 * 1000).toISOString();
 					case "7d":
 						return new Date(now - 7 * 24 * 60 * 60 * 1000).toISOString();
 					case "30d":
@@ -489,6 +530,23 @@
 					default:
 						return new Date(now - 7 * 24 * 60 * 60 * 1000).toISOString();
 				}
+			}
+
+			// Periods with too many samples (48 cron runs/day) to plot raw. The API
+			// buckets these to a daily median server-side via `bucket=day`; shorter
+			// periods return raw samples.
+			const DAILY_BUCKET_PERIODS = new Set(["7d", "30d", "90d"]);
+
+			/**
+			 * Parse a D1-stored timestamp ("YYYY-MM-DD HH:MM:SS", no TZ) as UTC.
+			 * `new Date("YYYY-MM-DD HH:MM:SS")` is implementation-defined and most
+			 * browsers treat it as *local* time, which shifts each point off its
+			 * true position on the UTC time axis. Normalize first.
+			 */
+			function parseStoredTimestamp(ts) {
+				if (!ts) return null;
+				if (ts.includes("T") || ts.endsWith("Z")) return new Date(ts);
+				return new Date(ts.replace(" ", "T") + "Z");
 			}
 
 			function formatMs(ms) {
@@ -504,8 +562,9 @@
 				return "bad";
 			}
 
-			function formatTime(iso) {
-				const d = new Date(iso);
+			function formatTime(ts) {
+				const d = parseStoredTimestamp(ts);
+				if (!d) return "";
 				const pad = (n) => String(n).padStart(2, "0");
 				return `${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 			}
@@ -555,13 +614,16 @@
 			async function loadConfig() {
 				configData = await fetchJson("/api/config");
 
-				// Show the target site (without protocol, it's tidier)
-				if (configData.target) {
-					document.getElementById("target-label").textContent = configData.target.replace(
-						/^https?:\/\//,
-						"",
-					);
+				const siteSelect = document.getElementById("site-select");
+				const sites = configData.sites ?? [];
+				for (const site of sites) {
+					const opt = document.createElement("option");
+					opt.value = site.id;
+					opt.textContent = site.label ? `${site.label} (${site.id})` : site.id;
+					if (site.id === configData.defaultSite) opt.selected = true;
+					siteSelect.appendChild(opt);
 				}
+				updateTargetLabel();
 
 				const routeSelect = document.getElementById("route-select");
 				for (const route of configData.routes) {
@@ -580,8 +642,22 @@
 				}
 			}
 
+			function currentSite() {
+				return document.getElementById("site-select").value || configData?.defaultSite || "blog";
+			}
+
+			function updateTargetLabel() {
+				const site = (configData?.sites ?? []).find((s) => s.id === currentSite());
+				const label = document.getElementById("target-label");
+				if (site?.targetUrl) {
+					label.textContent = site.targetUrl.replace(/^https?:\/\//, "");
+				} else {
+					label.textContent = "";
+				}
+			}
+
 			async function loadSummary() {
-				const data = await fetchJson("/api/summary");
+				const data = await fetchJson(`/api/summary?site=${encodeURIComponent(currentSite())}`);
 				const container = document.getElementById("summary-cards");
 				container.innerHTML = "";
 
@@ -697,10 +773,16 @@
 				const regions =
 					regionFilter === "all" ? configData.regions.map((r) => r.id) : [regionFilter];
 
-				// Fetch chart data for each region in parallel
+				const site = currentSite();
+				const bucketDaily = DAILY_BUCKET_PERIODS.has(period);
+
+				// Fetch chart data for each region in parallel. Daily views bucket
+				// server-side so the window isn't truncated by a row limit; sub-day
+				// views fetch raw samples (with deploy markers).
+				const tail = bucketDaily ? "&bucket=day" : "&limit=500";
 				const chartDataPromises = regions.map((region) =>
 					fetchJson(
-						`/api/chart?route=${encodeURIComponent(route)}&region=${region}&since=${since}&limit=500`,
+						`/api/chart?site=${encodeURIComponent(site)}&route=${encodeURIComponent(route)}&region=${region}&since=${since}${tail}`,
 					),
 				);
 				const chartResults = await Promise.all(chartDataPromises);
@@ -715,15 +797,24 @@
 					const result = chartResults[i];
 					const color = REGION_COLORS[region] || "#888";
 
+					const coldPoints = result.data.map((d) => ({
+						x: parseStoredTimestamp(d.timestamp),
+						y: d.coldTtfbMs,
+						prNumber: d.prNumber,
+						sha: d.sha,
+						source: d.source,
+					}));
+					const warmPoints = result.data.map((d) => ({
+						x: parseStoredTimestamp(d.timestamp),
+						y: d.warmTtfbMs,
+						prNumber: d.prNumber,
+						sha: d.sha,
+						source: d.source,
+					}));
+
 					coldDatasets.push({
-						label: REGION_LABELS[region] || region,
-						data: result.data.map((d) => ({
-							x: new Date(d.timestamp),
-							y: d.coldTtfbMs,
-							prNumber: d.prNumber,
-							sha: d.sha,
-							source: d.source,
-						})),
+						label: regionLabel(region),
+						data: coldPoints,
 						borderColor: color,
 						backgroundColor: color + "20",
 						borderWidth: 1.5,
@@ -748,14 +839,8 @@
 					});
 
 					warmDatasets.push({
-						label: REGION_LABELS[region] || region,
-						data: result.data.map((d) => ({
-							x: new Date(d.timestamp),
-							y: d.warmTtfbMs,
-							prNumber: d.prNumber,
-							sha: d.sha,
-							source: d.source,
-						})),
+						label: regionLabel(region),
+						data: warmPoints,
 						borderColor: color,
 						backgroundColor: color + "20",
 						borderWidth: 1.5,
@@ -787,8 +872,8 @@
 							const key = `deploy-${marker.sha || marker.timestamp}-${region}`;
 							annotations[key] = {
 								type: "line",
-								xMin: new Date(marker.timestamp),
-								xMax: new Date(marker.timestamp),
+								xMin: parseStoredTimestamp(marker.timestamp),
+								xMax: parseStoredTimestamp(marker.timestamp),
 								borderColor: "#ff6b6b40",
 								borderWidth: 1,
 								borderDash: [4, 4],
@@ -830,6 +915,7 @@
 				const since = periodToSince(period);
 
 				const params = new URLSearchParams({
+					site: currentSite(),
 					since,
 					limit: "50",
 				});
@@ -887,15 +973,60 @@
 				}
 			}
 
+			// Each control mirrors into the URL hash (#site=…&route=…&region=…&period=…)
+			// so a view is shareable, bookmarkable, and restored on reload.
+			const HASH_CONTROLS = [
+				["site", "site-select"],
+				["route", "route-select"],
+				["region", "region-select"],
+				["period", "period-select"],
+			];
+
+			function applyHashToSelects() {
+				const params = new URLSearchParams(location.hash.slice(1));
+				for (const [key, id] of HASH_CONTROLS) {
+					const value = params.get(key);
+					const select = document.getElementById(id);
+					if (value != null && [...select.options].some((o) => o.value === value)) {
+						select.value = value;
+					}
+				}
+				updateTargetLabel();
+			}
+
+			function writeHashFromSelects() {
+				const params = new URLSearchParams();
+				for (const [key, id] of HASH_CONTROLS) {
+					params.set(key, document.getElementById(id).value);
+				}
+				const hash = `#${params}`;
+				if (hash !== location.hash) history.replaceState(null, "", hash);
+			}
+
 			async function init() {
 				try {
 					await loadConfig();
+					applyHashToSelects();
+					writeHashFromSelects();
 					await refresh();
 
-					// Refresh on control changes
-					document.getElementById("route-select").addEventListener("change", refresh);
-					document.getElementById("region-select").addEventListener("change", refresh);
-					document.getElementById("period-select").addEventListener("change", refresh);
+					const syncAndRefresh = () => {
+						writeHashFromSelects();
+						refresh();
+					};
+					document.getElementById("site-select").addEventListener("change", () => {
+						updateTargetLabel();
+						syncAndRefresh();
+					});
+					document.getElementById("route-select").addEventListener("change", syncAndRefresh);
+					document.getElementById("region-select").addEventListener("change", syncAndRefresh);
+					document.getElementById("period-select").addEventListener("change", syncAndRefresh);
+
+					// Reflect external hash changes (manual edit, back/forward).
+					window.addEventListener("hashchange", () => {
+						applyHashToSelects();
+						refresh();
+					});
 
 					// Auto-refresh every 5 minutes
 					setInterval(refresh, 5 * 60 * 1000);

@@ -5,7 +5,18 @@ export { cn, formatRelativeTime } from "./utils.js";
 
 // Builders and validation
 export { blocks, elements } from "./builders.js";
-export { validateBlocks } from "./validation.js";
+export { findDarkVariantErrors } from "./dark-variant.js";
+export type { DarkVariantError, DarkVariantErrorKind } from "./dark-variant.js";
+export {
+	BLOCK_RESPONSE_LIMITS,
+	isEditorDraftPatchEffect,
+	isSafePluginPagePath,
+	normalizePluginPagePath,
+	validateBlocks,
+	validateContentEditorActionResponse,
+	validateContentEditorPanelInteraction,
+	validateEditorDraftPatchEffect,
+} from "./validation.js";
 
 // Re-export all types
 export type {
@@ -13,6 +24,12 @@ export type {
 	ConfirmDialog,
 	// Elements
 	ButtonElement,
+	LinkElement,
+	LinkTarget,
+	LinkTargetResolver,
+	NavigationElement,
+	MenuElement,
+	ActionElement,
 	TextInputElement,
 	NumberInputElement,
 	SelectElement,
@@ -22,6 +39,9 @@ export type {
 	ComboboxElement,
 	DateInputElement,
 	RadioElement,
+	RepeaterElement,
+	RepeaterSubField,
+	MediaPickerElement,
 	Element,
 	// Form
 	FieldCondition,
@@ -33,6 +53,7 @@ export type {
 	ChartConfig,
 	TimeseriesChartConfig,
 	CustomChartConfig,
+	TabPanel,
 	// Blocks
 	HeaderBlock,
 	SectionBlock,
@@ -47,14 +68,26 @@ export type {
 	ColumnsBlock,
 	ChartBlock,
 	CodeBlock,
+	TabBlock,
 	BannerBlock,
 	MeterBlock,
+	EmptyBlock,
+	AccordionBlock,
 	Block,
 	// Interactions
 	BlockAction,
 	FormSubmit,
 	PageLoad,
 	BlockInteraction,
+	ContentEditorPanelInteraction,
+	ContentEditorActionInvocation,
+	PluginUiContext,
+	ContentEditorActionResponse,
+	EditorDraftFieldDefinition,
+	EditorDraftInvocationReceipt,
+	EditorDraftPatchEffect,
+	EditorDraftPatchOperation,
+	EditorDraftSnapshot,
 	// Response
 	BlockResponse,
 } from "./types.js";

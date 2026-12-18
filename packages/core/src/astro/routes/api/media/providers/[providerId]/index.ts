@@ -9,6 +9,7 @@ import type { APIRoute } from "astro";
 
 import { requirePerm } from "#api/authorize.js";
 import { apiError, apiSuccess, handleError } from "#api/error.js";
+import { BodyTooLargeError, multipartBudget, readRequestFormData } from "#api/request-body.js";
 
 export const prerender = false;
 
@@ -37,9 +38,8 @@ export const GET: APIRoute = async ({ params, request, locals }) => {
 
 	const url = new URL(request.url);
 	const cursor = url.searchParams.get("cursor") || undefined;
-	const limit = url.searchParams.get("limit")
-		? parseInt(url.searchParams.get("limit")!, 10)
-		: undefined;
+	const rawLimit = url.searchParams.get("limit");
+	const limit = rawLimit ? Math.max(1, Math.min(parseInt(rawLimit, 10) || 50, 100)) : undefined;
 	const query = url.searchParams.get("query") || undefined;
 	const mimeType = url.searchParams.get("mimeType") || undefined;
 
@@ -87,8 +87,17 @@ export const POST: APIRoute = async ({ params, request, locals }) => {
 		return apiError("NOT_SUPPORTED", `Provider "${providerId}" does not support uploads`, 400);
 	}
 
+	// Basic size validation (default 50MB, configurable via maxUploadSize)
+	const maxSize = emdash.config?.maxUploadSize ?? 50 * 1024 * 1024;
+	const fileTooLarge = () =>
+		apiError(
+			"FILE_TOO_LARGE",
+			`File exceeds maximum size of ${Math.round(maxSize / 1024 / 1024)}MB`,
+			413,
+		);
+
 	try {
-		const formData = await request.formData();
+		const formData = await readRequestFormData(request, multipartBudget(maxSize));
 		const fileEntry = formData.get("file");
 		const file = fileEntry instanceof File ? fileEntry : null;
 		const altEntry = formData.get("alt");
@@ -96,6 +105,10 @@ export const POST: APIRoute = async ({ params, request, locals }) => {
 
 		if (!file) {
 			return apiError("NO_FILE", "No file provided", 400);
+		}
+
+		if (file.size > maxSize) {
+			return fileTooLarge();
 		}
 
 		const item = await provider.upload({
@@ -106,6 +119,7 @@ export const POST: APIRoute = async ({ params, request, locals }) => {
 
 		return apiSuccess({ item }, 201);
 	} catch (error) {
+		if (error instanceof BodyTooLargeError) return fileTooLarge();
 		return handleError(error, "Failed to upload to provider", "PROVIDER_UPLOAD_ERROR");
 	}
 };

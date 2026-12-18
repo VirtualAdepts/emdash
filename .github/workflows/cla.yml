@@ -8,7 +8,6 @@ on:
 
 permissions:
   actions: write
-  checks: read
   contents: write
   issues: write
   pull-requests: write
@@ -16,10 +15,11 @@ permissions:
 
 jobs:
   CLAssistant:
+    if: github.repository_id == '1198246700'
     runs-on: ubuntu-latest
     steps:
       - name: "CLA Assistant"
-        if: (github.event.issue.pull_request && (github.event.comment.body == 'recheck' || github.event.comment.body == 'I have read the CLA Document and I hereby sign the CLA')) || github.event_name == 'pull_request_target'
+        if: (github.event.issue.pull_request && (github.event.comment.body == 'recheck' || startsWith(github.event.comment.body, 'I have read the CLA Document and I hereby sign the CLA'))) || github.event_name == 'pull_request_target'
         uses: contributor-assistant/github-action@ca4a40a7d1004f18d9960b404b97e5f30a505a08 # v2.6.1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -27,12 +27,15 @@ jobs:
           path-to-signatures: "signatures/version1/cla.json"
           path-to-document: "https://www.cloudflare.com/cla/"
           branch: "cla-signatures"
-          allowlist: dependabot[bot],emdashbot[bot],copilot-swe-agent[bot]
+          allowlist: dependabot[bot],emdashbot[bot],copilot-swe-agent[bot],emdash-autofix[bot]
           lock-pullrequest-aftermerge: false
 
   label:
     needs: CLAssistant
-    if: always() && (github.event_name == 'pull_request_target' || github.event.issue.pull_request)
+    if: >-
+      always() &&
+      github.repository_id == '1198246700' &&
+      (github.event_name == 'pull_request_target' || github.event.issue.pull_request)
     runs-on: ubuntu-latest
     steps:
       - name: Label CLA status
@@ -48,11 +51,18 @@ jobs:
             // Get the PR to read head SHA
             const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
 
-            // Read the CLA check run (the CLA Assistant uses check runs, not commit statuses)
-            const { data: checkRuns } = await github.rest.checks.listForRef({
-              owner, repo, ref: pr.head.sha,
+            // Read the CLAssistant job from this workflow's latest pull_request_target
+            // run, which always uses the base branch's workflow file.
+            const { data: runs } = await github.rest.actions.listWorkflowRuns({
+              owner, repo, workflow_id: 'cla.yml', event: 'pull_request_target',
+              head_sha: pr.head.sha, per_page: 1,
             });
-            const claCheck = checkRuns.check_runs.find(cr => cr.name === 'CLAssistant');
+            const run = runs.workflow_runs[0];
+            if (!run) return;
+            const { data: jobs } = await github.rest.actions.listJobsForWorkflowRun({
+              owner, repo, run_id: run.id, filter: 'latest',
+            });
+            const claCheck = jobs.jobs.find(job => job.name === 'CLAssistant');
             if (!claCheck || claCheck.status !== 'completed') return;
 
             const signed = claCheck.conclusion === 'success';

@@ -53,11 +53,16 @@ export interface RegistrationResponse {
 export interface VerifiedRegistration {
 	credentialId: string;
 	publicKey: Uint8Array;
+	algorithm: number;
 	counter: number;
 	deviceType: DeviceType;
 	backedUp: boolean;
 	transports: AuthenticatorTransport[];
 }
+
+export type VerifiedRegistrationWithContext<Context> = VerifiedRegistration & {
+	challengeContext: Context;
+};
 
 // ============================================================================
 // Authentication (Using an existing passkey)
@@ -93,6 +98,10 @@ export interface VerifiedAuthentication {
 	newCounter: number;
 }
 
+export type VerifiedAuthenticationWithContext<Context> = VerifiedAuthentication & {
+	challengeContext: Context;
+};
+
 // ============================================================================
 // Challenge storage
 // ============================================================================
@@ -103,10 +112,19 @@ export interface ChallengeStore {
 	delete(challenge: string): Promise<void>;
 }
 
+/** A store that removes and returns a challenge in one atomic operation. */
+export interface AtomicChallengeStore {
+	readonly atomic: true;
+	set(challenge: string, data: ChallengeData): Promise<void>;
+	consume(challenge: string): Promise<ChallengeData | null>;
+}
+
 export interface ChallengeData {
 	type: "registration" | "authentication";
 	userId?: string; // For registration, the user being registered
 	expiresAt: number;
+	/** Canonical output from `encodeChallengeContext`. */
+	context?: string;
 }
 
 // ============================================================================
@@ -116,5 +134,13 @@ export interface ChallengeData {
 export interface PasskeyConfig {
 	rpName: string;
 	rpId: string;
-	origin: string;
+	/**
+	 * Accepted client-data origins. The first entry is the canonical/preferred
+	 * origin; verification accepts any entry. Multiple entries support
+	 * deployments where the same RP is reachable under several hostnames
+	 * sharing `rpId` (e.g. apex + preview subdomain).
+	 */
+	origins: string[];
+	/** Defaults to `preferred` for backwards compatibility. */
+	userVerification?: "discouraged" | "preferred" | "required";
 }

@@ -3,7 +3,7 @@
  *
  * Built-in plugin that registers email:deliver as an exclusive hook.
  * Logs emails to console and stores them in memory (capped at 100).
- * Auto-activated when import.meta.env.DEV is true and no other provider is selected.
+ * Auto-activated under `astro dev` when no other provider is selected.
  *
  */
 
@@ -30,9 +30,16 @@ export interface StoredEmail {
  * instances (the runtime and the route handler may load separate copies
  * of this module, but globalThis is always the same object).
  */
-const GLOBAL_KEY = "__emdash_dev_emails__" as const;
-const storedEmails: StoredEmail[] = ((globalThis as Record<string, unknown>)[GLOBAL_KEY] ??=
-	[]) as StoredEmail[];
+const GLOBAL_KEY = Symbol.for("emdash:dev-emails");
+const g = globalThis as Record<symbol, unknown>;
+const storedEmails: StoredEmail[] = (() => {
+	// eslint-disable-next-line typescript/no-unsafe-type-assertion -- globalThis singleton pattern (see request-context.ts)
+	const existing = g[GLOBAL_KEY] as StoredEmail[] | undefined;
+	if (existing) return existing;
+	const fresh: StoredEmail[] = [];
+	g[GLOBAL_KEY] = fresh;
+	return fresh;
+})();
 
 /**
  * Get all stored dev emails (most recent first).
@@ -62,6 +69,8 @@ export async function devConsoleEmailDeliver(
 		`\n📧 [dev-email] Email sent\n` +
 			`   From: ${source}\n` +
 			`   To: ${message.to}\n` +
+			(message.cc?.length ? `   Cc: ${message.cc.join(", ")}\n` : "") +
+			(message.replyTo ? `   Reply-To: ${message.replyTo}\n` : "") +
 			`   Subject: ${message.subject}\n` +
 			`   Text: ${message.text.slice(0, 200)}${message.text.length > 200 ? "..." : ""}\n`,
 	);

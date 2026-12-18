@@ -1,10 +1,22 @@
 ---
 /**
- * Renders base SEO metadata, plugin-contributed metadata, and trusted head fragments.
+ * Renders base SEO metadata, plugin-contributed metadata, the EmDash generator
+ * tag, and trusted head fragments.
  *
  * Base SEO metadata (meta tags, OG, Twitter Card, canonical, JSON-LD) is generated
- * from the page context's seo/articleMeta/siteName fields. Plugin contributions
- * come after, so they can override base tags via first-wins dedup in resolvePageMetadata().
+ * from the page context's seo/articleMeta/siteName fields. When the page renders
+ * a content entry (`page.content` is set) that was fetched through EmDash's
+ * content APIs in this request (`getEmDashEntry()` or the live loader,
+ * including warm object-cache hits), the entry's SEO panel values are overlaid
+ * onto the page context automatically: the entry query folds the
+ * `_emdash_seo` row in as a subselect and primes a request-scoped cache, so
+ * the overlay costs zero additional queries. Editor-set values flow into the
+ * base contributions, the JSON-LD builders, and plugin hooks — the body
+ * fragment components apply the same overlay. Contributions are composed in
+ * the order `[...staging, ...plugin, ...site, ...base]` and resolved by
+ * `resolvePageMetadata()` with first-wins dedup. While the site is in
+ * staging, its `noindex` robots tag comes first and wins; otherwise plugin
+ * contributions override site-level ones, which override base ones.
  *
  * Usage:
  * ```astro
@@ -14,10 +26,31 @@
  * ```
  */
 import type { PublicPageContext, PageMetadataContribution } from "../plugins/types.js";
-import { resolvePageMetadata, renderPageMetadata } from "../page/metadata.js";
+// @ts-ignore - virtual module
+import virtualConfig from "virtual:emdash/config";
+import {
+	hasCompleteHreflangOverrides,
+	registerJsonLdCspHashes,
+	resolvePageMetadata,
+	renderPageMetadata,
+	type ResolvedPageMetadata,
+} from "../page/metadata.js";
 import { renderFragments } from "../page/fragments.js";
-import { generateBaseSeoContributions } from "../page/seo-contributions.js";
+import JsonLdScript from "./JsonLdScript.astro";
+import {
+	generateBaseSeoContributions,
+	generateSiteSeoContributions,
+	resolveSeoPanelPage,
+} from "../page/seo-contributions.js";
+import { renderSiteIdentity } from "../page/site-identity.js";
 import { getPageRuntime } from "../page/index.js";
+import { getSiteSettings } from "../settings/index.js";
+import { absolutizeMediaUrl } from "../page/absolute-url.js";
+import { getSiteOrigin } from "../api/site-origin.js";
+import { getHreflangAlternates } from "../seo/hreflang.js";
+import { getI18nConfig, isI18nEnabled } from "../i18n/config.js";
+import { generatorContent } from "../page/generator.js";
+import { VERSION } from "../version.js";
 
 interface Props {
 	page: PublicPageContext;
@@ -26,28 +59,115 @@ interface Props {
 const { page } = Astro.props;
 const runtime = getPageRuntime(Astro.locals as Record<string, unknown>);
 
-// Base SEO contributions from page context (always generated)
-const baseContributions: PageMetadataContribution[] = generateBaseSeoContributions(page);
-
 let metadataHtml = "";
+let siteIdentityHtml = "";
 let fragmentsHtml = "";
+let jsonLdScripts: ResolvedPageMetadata["jsonld"] = [];
 
 if (runtime) {
-	// Plugin contributions come BEFORE base, so resolvePageMetadata's
-	// first-wins dedup lets plugins override base SEO defaults
-	const pluginContributions = await runtime.collectPageMetadata(page);
-	const allContributions = [...pluginContributions, ...baseContributions];
-	const resolved = resolvePageMetadata(allContributions);
-	metadataHtml = renderPageMetadata(resolved);
+	// `getSiteSettings()` is request-cached and worker-cached, so when
+	// a parent template has already called it (the standard pattern in
+	// `Base.astro`), this is free. Otherwise it's a single batched
+	// query that supersedes any per-key fetch this component would
+	// otherwise have done. Loaded first because the site URL feeds the
+	// SEO-panel overlay below.
+	const siteSettings = await getSiteSettings();
+	const siteUrl =
+		page.siteUrl ||
+		siteSettings.url ||
+		(URL.canParse(page.url) ? getSiteOrigin(new URL(page.url), virtualConfig) : "");
 
-	const fragments = await runtime.collectPageFragments(page);
+	// SEO panel values for the rendered content entry, primed by
+	// the entry query's folded _emdash_seo column — a request-cache read,
+	// never a database query. Overlaid onto the page context before
+	// anything consumes it, so editor-set description/image/canonical/
+	// noindex take effect by default — in the rendered head tags, in the
+	// JSON-LD builders, and in what plugin hooks see — without the
+	// template wiring getSeoMeta().
+	const resolvedPage = await resolveSeoPanelPage(page, siteUrl, virtualConfig);
+
+	// Plugin page-metadata contributions and body fragments run in
+	// parallel. Plugin contributions come before site/base contributions.
+	const [pluginContributions, fragments] = await Promise.all([
+		runtime.collectPageMetadata(resolvedPage),
+		runtime.collectPageFragments(resolvedPage),
+	]);
+
+	// Site-level default OG image: applied per-page in base contributions
+	// rather than emitted unconditionally, so per-content images still win.
+	// `resolveMediaReference` populates `.url` on read; only the mediaId is
+	// stored, so an empty/orphaned reference safely yields undefined here.
+	//
+	// Absolutize so `og:image` / `twitter:image` / JSON-LD `image` carry a
+	// fully-qualified URL: many social-card scrapers (Slack, LinkedIn) refuse
+	// to follow relative paths even when the rest of the page provides
+	// canonical context.
+	const defaultOgImage = absolutizeMediaUrl(
+		siteSettings.seo?.defaultOgImage?.url,
+		siteSettings.url,
+		resolvedPage,
+		virtualConfig,
+	);
+	const baseContributions: PageMetadataContribution[] = generateBaseSeoContributions(
+		resolvedPage,
+		defaultOgImage,
+		virtualConfig,
+	);
+
+	// Partial overrides still need core alternates for the remaining locales.
+	// Include aliases because legacy content can store an Astro locale code
+	// instead of its canonical content locale.
+	const i18n = getI18nConfig();
+	const hreflangLocales = [...(i18n?.locales ?? []), ...Object.keys(i18n?.localeAliases ?? {})];
+	let hreflangContributions: PageMetadataContribution[] = [];
+	if (
+		page.content &&
+		isI18nEnabled() &&
+		!hasCompleteHreflangOverrides(pluginContributions, hreflangLocales)
+	) {
+		const alternates = await getHreflangAlternates(page.content.collection, page.content.id, {
+			siteUrl,
+			trailingSlash: virtualConfig?.trailingSlash,
+		});
+		hreflangContributions = alternates.map((a) => ({
+			kind: "link",
+			rel: "alternate",
+			href: a.href,
+			hreflang: a.hreflang,
+		}));
+	}
+
+	const siteContributions = generateSiteSeoContributions(siteSettings.seo);
+	const stagingContributions: PageMetadataContribution[] = siteSettings.staging
+		? [{ kind: "meta", name: "robots", content: "noindex, nofollow" }]
+		: [];
+	const allContributions = [
+		...stagingContributions,
+		...pluginContributions,
+		...siteContributions,
+		...baseContributions,
+		...hreflangContributions,
+	];
+	const resolved = resolvePageMetadata(allContributions);
+	jsonLdScripts = resolved.jsonld;
+	metadataHtml = renderPageMetadata(resolved, { includeJsonLd: false });
+	siteIdentityHtml = renderSiteIdentity({ favicon: siteSettings.favicon });
 	fragmentsHtml = renderFragments(fragments, "head");
 } else {
 	// No runtime (EmDash not initialized) — still render base SEO
+	const baseContributions: PageMetadataContribution[] = generateBaseSeoContributions(page, undefined, virtualConfig);
 	const resolved = resolvePageMetadata(baseContributions);
-	metadataHtml = renderPageMetadata(resolved);
+	jsonLdScripts = resolved.jsonld;
+	metadataHtml = renderPageMetadata(resolved, { includeJsonLd: false });
 }
+
+await registerJsonLdCspHashes(virtualConfig.astroCspEnabled === true, () => Astro.csp, jsonLdScripts);
 ---
 
 <Fragment set:html={metadataHtml} />
+{virtualConfig.generator !== false && <meta name="generator" content={generatorContent(VERSION)} />}
+{
+	jsonLdScripts.map(({ json }) => <JsonLdScript json={json} />)
+}
+<Fragment set:html={siteIdentityHtml} />
 <Fragment set:html={fragmentsHtml} />

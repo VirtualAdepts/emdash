@@ -1,72 +1,162 @@
-import { Button, Input, InputArea, Loader, Switch } from "@cloudflare/kumo";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+	Badge,
+	Button,
+	DropdownMenu,
+	LayerCard,
+	Loader,
+	Select,
+	Table,
+	Toast,
+} from "@cloudflare/kumo";
+import { useLingui } from "@lingui/react/macro";
+import { IdentificationCard, Pencil, Plus, Trash } from "@phosphor-icons/react";
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useNavigate, useSearch } from "@tanstack/react-router";
 import * as React from "react";
 
+import { BylineFormDialog, type BylineFormValues } from "../components/BylineFormDialog.js";
 import { ConfirmDialog } from "../components/ConfirmDialog.js";
-import { DialogError, getMutationError } from "../components/DialogError.js";
+import {
+	DataTable,
+	RowActionsMenu,
+	RowMeta,
+	RowTitleButton,
+	secondaryColumn,
+	tertiaryColumn,
+} from "../components/DataTable.js";
+import { LocaleSwitcher, useI18nConfig } from "../components/LocaleSwitcher.js";
+import { RouterLinkButton } from "../components/RouterLinkButton.js";
+import { BYLINE_SCHEMA_NAV_ITEM } from "../components/Sidebar.js";
+import { TableToolbar, TableToolbarSearch } from "../components/TableToolbar.js";
+import { TranslationsPanel } from "../components/TranslationsPanel.js";
 import {
 	createByline,
+	createBylineTranslation,
 	deleteByline,
+	fetchBylineTranslations,
 	fetchBylines,
-	fetchUsers,
 	updateByline,
 	type BylineSummary,
-	type UserListItem,
 } from "../lib/api";
+import { fetchManifest } from "../lib/api/client.js";
+import { useCurrentUser } from "../lib/api/current-user.js";
+import { useDebouncedValue } from "../lib/hooks.js";
 
-interface BylineFormState {
-	slug: string;
-	displayName: string;
-	bio: string;
-	websiteUrl: string;
-	userId: string | null;
-	isGuest: boolean;
+const BYLINE_NAME_SEPARATOR = /\s+/;
+const BYLINE_INITIAL_SEGMENTER = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
+export interface LoadMoreSnapshot {
+	search: string;
+	guestFilter: "all" | "guest" | "linked";
+	locale: string | undefined;
+	cursor: string;
 }
 
-function toFormState(byline?: BylineSummary | null): BylineFormState {
-	if (!byline) {
-		return {
-			slug: "",
-			displayName: "",
-			bio: "",
-			websiteUrl: "",
-			userId: null,
-			isGuest: false,
-		};
-	}
-
-	return {
-		slug: byline.slug,
-		displayName: byline.displayName,
-		bio: byline.bio ?? "",
-		websiteUrl: byline.websiteUrl ?? "",
-		userId: byline.userId,
-		isGuest: byline.isGuest,
-	};
+/**
+ * True when the load-more snapshot still matches the current filter state.
+ * Used to discard appends from requests whose filters have changed mid-flight.
+ */
+export function loadMoreSnapshotMatches(
+	snapshot: LoadMoreSnapshot,
+	current: Omit<LoadMoreSnapshot, "cursor">,
+): boolean {
+	return (
+		snapshot.search === current.search &&
+		snapshot.guestFilter === current.guestFilter &&
+		snapshot.locale === current.locale
+	);
 }
 
-function getUserLabel(user: UserListItem): string {
-	if (user.name) return `${user.name} (${user.email})`;
-	return user.email;
+function BylineMonogram({ name }: { name: string }) {
+	const initials = name
+		.trim()
+		.split(BYLINE_NAME_SEPARATOR)
+		.slice(0, 2)
+		.map((part) => BYLINE_INITIAL_SEGMENTER.segment(part).containing(0)?.segment ?? "")
+		.join("")
+		.toLocaleUpperCase();
+
+	return (
+		<span
+			aria-hidden="true"
+			className="flex size-10 shrink-0 items-center justify-center rounded-full bg-kumo-tint text-sm font-semibold text-kumo-strong ring-1 ring-kumo-line"
+		>
+			{initials || <IdentificationCard className="size-5" />}
+		</span>
+	);
+}
+
+function BylineTypeBadge({ byline }: { byline: BylineSummary }) {
+	const { t } = useLingui();
+	return (
+		<Badge variant={byline.userId && !byline.isGuest ? "success" : "secondary"}>
+			{byline.isGuest ? t`Guest` : byline.userId ? t`Linked user` : t`Unlinked`}
+		</Badge>
+	);
 }
 
 export function BylinesPage() {
+	const { t } = useLingui();
 	const queryClient = useQueryClient();
+	const toastManager = Toast.useToastManager();
+	const navigate = useNavigate();
+	const { locale: routeLocale } = useSearch({ from: "/_admin/bylines" });
 	const [search, setSearch] = React.useState("");
+	// Debounce the search before it feeds the query key/fetch so typing stays
+	// responsive — the input stays bound to raw `search` while only the
+	// debounced value drives refetches.
+	const debouncedSearch = useDebouncedValue(search, 300);
 	const [guestFilter, setGuestFilter] = React.useState<"all" | "guest" | "linked">("all");
 	const [selectedId, setSelectedId] = React.useState<string | null>(null);
-	const [showDeleteConfirm, setShowDeleteConfirm] = React.useState(false);
+	const [formOpen, setFormOpen] = React.useState(false);
+	const [deleteTarget, setDeleteTarget] = React.useState<BylineSummary | null>(null);
 	const [allItems, setAllItems] = React.useState<BylineSummary[]>([]);
 	const [nextCursor, setNextCursor] = React.useState<string | undefined>(undefined);
 
+	// Manifest powers the locale switcher: the configured locales + default
+	// locale come from the site's emdash config, exposed on the manifest.
+	const { data: manifest } = useQuery({
+		queryKey: ["manifest"],
+		queryFn: fetchManifest,
+	});
+	const i18n = useI18nConfig(manifest);
+	const isMultiLocale = !!i18n && i18n.locales.length > 1;
+
+	const { data: currentUser } = useCurrentUser();
+	const canManageBylineSchema = (currentUser?.role ?? 0) >= BYLINE_SCHEMA_NAV_ITEM.minRole;
+	// `activeLocale` is the URL search param when present, else the default.
+	// Picker on a translated post can be expected to scope to the post's
+	// locale (Phase 4 wires that up); for the bylines manager itself the
+	// active locale just filters the list and seeds new bylines.
+	const activeLocale = routeLocale ?? i18n?.defaultLocale ?? undefined;
+
+	const handleLocaleChange = (locale: string) => {
+		void navigate({
+			to: "/bylines",
+			search: { locale: locale || undefined },
+		});
+		// Switching locales invalidates the previously-selected byline (it
+		// belongs to a different list); clear selection so the editor opens
+		// in "create" mode at the new locale.
+		setSelectedId(null);
+	};
+
 	const { data, isLoading, error } = useQuery({
-		queryKey: ["bylines", search, guestFilter],
+		queryKey: ["bylines", debouncedSearch, guestFilter, activeLocale ?? null],
 		queryFn: () =>
 			fetchBylines({
-				search: search || undefined,
+				search: debouncedSearch || undefined,
 				isGuest: guestFilter === "all" ? undefined : guestFilter === "guest",
+				locale: activeLocale,
 				limit: 50,
 			}),
+		// Keep the previous results on screen while a new search/filter query
+		// loads. Without this, changing the query key drops `data` to
+		// `undefined`, the `isLoading && !data` gate re-engages, and the whole
+		// page collapses into the full-page loader on every settled keystroke —
+		// the focus-losing "reload" reported in #1220 that the debounce alone
+		// only reduced in frequency. Matches ContentEditor's search pattern.
+		placeholderData: keepPreviousData,
 	});
 
 	// Reset accumulated items when filters change
@@ -77,86 +167,94 @@ export function BylinesPage() {
 		}
 	}, [data]);
 
-	const { data: usersData } = useQuery({
-		queryKey: ["users", "byline-linking"],
-		queryFn: () => fetchUsers({ limit: 100 }),
-	});
-
-	const users = usersData?.items ?? [];
-
+	// Snapshot filters at click-time and discard the response if the user
+	// changed any of them while the request was in flight — otherwise stale
+	// pages from a different filter set get appended to the visible list.
 	const loadMoreMutation = useMutation({
-		mutationFn: async () => {
-			if (!nextCursor) return null;
-			return fetchBylines({
-				search: search || undefined,
-				isGuest: guestFilter === "all" ? undefined : guestFilter === "guest",
+		mutationFn: async (snapshot: LoadMoreSnapshot) => {
+			const result = await fetchBylines({
+				search: snapshot.search || undefined,
+				isGuest: snapshot.guestFilter === "all" ? undefined : snapshot.guestFilter === "guest",
+				locale: snapshot.locale,
 				limit: 50,
-				cursor: nextCursor,
+				cursor: snapshot.cursor,
 			});
+			return { result, snapshot };
 		},
-		onSuccess: (result) => {
-			if (result) {
-				setAllItems((prev) => [...prev, ...result.items]);
-				setNextCursor(result.nextCursor);
+		onSuccess: ({ result, snapshot }) => {
+			if (
+				!loadMoreSnapshotMatches(snapshot, {
+					search: debouncedSearch,
+					guestFilter,
+					locale: activeLocale,
+				})
+			) {
+				return;
 			}
+			setAllItems((prev) => [...prev, ...result.items]);
+			setNextCursor(result.nextCursor);
 		},
 	});
 
 	const items = allItems;
+	// The selected byline may be a sibling of the open byline reached via
+	// TranslationsPanel, which isn't in the list; the form dialog loads it.
 	const selected = items.find((item) => item.id === selectedId) ?? null;
 
-	const [form, setForm] = React.useState<BylineFormState>(() => toFormState(null));
+	// Translations: only fetched when a multi-locale install has a byline
+	// open. The panel renders one row per configured locale, with Translate
+	// or Edit buttons depending on which siblings exist.
+	const { data: translationsData } = useQuery({
+		queryKey: ["byline-translations", selectedId],
+		queryFn: () =>
+			selectedId ? fetchBylineTranslations(selectedId) : Promise.resolve({ items: [] }),
+		enabled: !!selectedId && isMultiLocale,
+	});
 
-	React.useEffect(() => {
-		setForm(toFormState(selected));
-	}, [selectedId, selected]);
+	const deleteMutation = useMutation({
+		mutationFn: (id: string) => deleteByline(id),
+		onSuccess: () => {
+			void queryClient.invalidateQueries({ queryKey: ["bylines"] });
+			setFormOpen(false);
+			setSelectedId(null);
+			setDeleteTarget(null);
+			toastManager.add({ title: t`Byline deleted` });
+		},
+	});
 
-	const createMutation = useMutation({
-		mutationFn: () =>
-			createByline({
-				slug: form.slug,
-				displayName: form.displayName,
-				bio: form.bio || null,
-				websiteUrl: form.websiteUrl || null,
-				userId: form.userId,
-				isGuest: form.isGuest,
-			}),
+	// Translate-this-byline action: creates a sibling row in the target locale
+	// joined to the same translation_group. We track `pendingTranslationLocale`
+	// so the TranslationsPanel can disable the right button while in flight.
+	const [pendingTranslationLocale, setPendingTranslationLocale] = React.useState<string | null>(
+		null,
+	);
+	const translateMutation = useMutation({
+		mutationFn: (targetLocale: string) => {
+			if (!selectedId) throw new Error("No byline selected");
+			setPendingTranslationLocale(targetLocale);
+			return createBylineTranslation(selectedId, { locale: targetLocale });
+		},
+		onSettled: () => {
+			setPendingTranslationLocale(null);
+		},
 		onSuccess: (created) => {
 			void queryClient.invalidateQueries({ queryKey: ["bylines"] });
+			if (selectedId) {
+				void queryClient.invalidateQueries({
+					queryKey: ["byline-translations", selectedId],
+				});
+			}
+			// Switch the admin locale to the new sibling's locale and open it
+			// in the editor — same flow as menus/taxonomies after Translate.
+			void navigate({
+				to: "/bylines",
+				search: { locale: created.locale },
+			});
 			setSelectedId(created.id);
 		},
 	});
 
-	const updateMutation = useMutation({
-		mutationFn: () => {
-			if (!selectedId) throw new Error("No byline selected");
-			return updateByline(selectedId, {
-				slug: form.slug,
-				displayName: form.displayName,
-				bio: form.bio || null,
-				websiteUrl: form.websiteUrl || null,
-				userId: form.userId,
-				isGuest: form.isGuest,
-			});
-		},
-		onSuccess: () => {
-			void queryClient.invalidateQueries({ queryKey: ["bylines"] });
-		},
-	});
-
-	const deleteMutation = useMutation({
-		mutationFn: () => {
-			if (!selectedId) throw new Error("No byline selected");
-			return deleteByline(selectedId);
-		},
-		onSuccess: () => {
-			void queryClient.invalidateQueries({ queryKey: ["bylines"] });
-			setSelectedId(null);
-			setShowDeleteConfirm(false);
-		},
-	});
-
-	if (isLoading) {
+	if (isLoading && !data) {
 		return (
 			<div className="flex items-center justify-center min-h-[30vh]">
 				<Loader />
@@ -165,180 +263,284 @@ export function BylinesPage() {
 	}
 
 	if (error) {
-		return <div className="text-kumo-danger">Failed to load bylines: {error.message}</div>;
+		return <div className="text-kumo-danger">{t`Failed to load bylines: ${error.message}`}</div>;
 	}
 
-	const isSaving = createMutation.isPending || updateMutation.isPending;
-	const mutationError = createMutation.error || updateMutation.error || deleteMutation.error;
+	const openCreate = () => {
+		setSelectedId(null);
+		translateMutation.reset();
+		setFormOpen(true);
+	};
+	const openEdit = (item: BylineSummary) => {
+		setSelectedId(item.id);
+		translateMutation.reset();
+		setFormOpen(true);
+	};
+	const closeForm = () => {
+		setFormOpen(false);
+		setSelectedId(null);
+		translateMutation.reset();
+	};
+	const saveByline = (values: BylineFormValues) =>
+		selectedId
+			? updateByline(selectedId, values)
+			: createByline({ ...values, locale: activeLocale });
+	const handleBylineSaved = (saved: BylineSummary) => {
+		if (selectedId) {
+			setAllItems((prev) => prev.map((item) => (item.id === saved.id ? saved : item)));
+		}
+		void queryClient.invalidateQueries({ queryKey: ["bylines"] });
+		setFormOpen(false);
+		setSelectedId(null);
+		toastManager.add({ title: selectedId ? t`Byline updated` : t`Byline created` });
+	};
 
 	return (
-		<div className="grid grid-cols-1 gap-6 lg:grid-cols-[320px_1fr]">
-			<div className="rounded-lg border p-4">
-				<div className="mb-4 space-y-2">
-					<Input
-						placeholder="Search bylines"
-						value={search}
-						onChange={(e) => setSearch(e.target.value)}
-					/>
-					<div className="flex items-center gap-2">
-						<select
-							aria-label="Filter byline type"
-							value={guestFilter}
-							onChange={(e) => setGuestFilter(e.target.value as "all" | "guest" | "linked")}
-							className="w-full rounded border bg-kumo-base px-3 py-2 text-sm"
-						>
-							<option value="all">All bylines</option>
-							<option value="guest">Guest only</option>
-							<option value="linked">Linked only</option>
-						</select>
-						<Button
-							variant="secondary"
-							onClick={() => {
-								setSelectedId(null);
-								setForm(toFormState(null));
-							}}
-						>
-							New
-						</Button>
-					</div>
+		<div className="space-y-6">
+			<header className="flex flex-wrap items-center justify-between gap-4">
+				<div className="space-y-1">
+					<h1 className="text-2xl font-semibold leading-tight">{t`Bylines`}</h1>
+					<p className="text-sm text-kumo-subtle">
+						{t`Manage the people and teams credited on your content.`}
+					</p>
 				</div>
-
-				<div className="space-y-2 max-h-[70vh] overflow-auto">
-					{items.map((item) => {
-						const active = item.id === selectedId;
-						return (
-							<button
-								key={item.id}
-								type="button"
-								onClick={() => setSelectedId(item.id)}
-								className={`w-full rounded border p-3 text-start ${
-									active ? "border-kumo-brand bg-kumo-brand/10" : "border-kumo-line"
-								}`}
-							>
-								<p className="font-medium">{item.displayName}</p>
-								<p className="text-xs text-kumo-subtle">
-									{item.slug}
-									{item.isGuest ? " - Guest" : item.userId ? " - Linked" : ""}
-								</p>
-							</button>
-						);
-					})}
-					{items.length === 0 && <p className="text-sm text-kumo-subtle">No bylines found</p>}
-					{nextCursor && (
-						<Button
-							variant="secondary"
-							className="w-full mt-2"
-							onClick={() => loadMoreMutation.mutate()}
-							disabled={loadMoreMutation.isPending}
-						>
-							{loadMoreMutation.isPending ? "Loading..." : "Load more"}
-						</Button>
+				<div className="flex flex-wrap items-center gap-2">
+					{isMultiLocale && i18n && activeLocale && (
+						<LocaleSwitcher
+							locales={i18n.locales}
+							defaultLocale={i18n.defaultLocale}
+							value={activeLocale}
+							onChange={handleLocaleChange}
+						/>
 					)}
-				</div>
-			</div>
-
-			<div className="rounded-lg border p-6">
-				<h2 className="text-lg font-semibold mb-4">
-					{selected ? `Edit ${selected.displayName}` : "Create byline"}
-				</h2>
-
-				<div className="space-y-4">
-					<Input
-						label="Display name"
-						value={form.displayName}
-						onChange={(e) => setForm((prev) => ({ ...prev, displayName: e.target.value }))}
-					/>
-					<Input
-						label="Slug"
-						value={form.slug}
-						onChange={(e) => setForm((prev) => ({ ...prev, slug: e.target.value }))}
-					/>
-					<Input
-						label="Website URL"
-						value={form.websiteUrl}
-						onChange={(e) => setForm((prev) => ({ ...prev, websiteUrl: e.target.value }))}
-					/>
-					<InputArea
-						label="Bio"
-						value={form.bio}
-						onChange={(e) => setForm((prev) => ({ ...prev, bio: e.target.value }))}
-						rows={5}
-					/>
-					<div>
-						<label className="text-sm font-medium">Linked user</label>
-						<select
-							value={form.userId ?? ""}
-							onChange={(e) =>
-								setForm((prev) => ({
-									...prev,
-									userId: e.target.value || null,
-									isGuest: e.target.value ? false : prev.isGuest,
-								}))
-							}
-							className="mt-1 w-full rounded border bg-kumo-base px-3 py-2 text-sm"
+					{canManageBylineSchema && (
+						<RouterLinkButton
+							to={BYLINE_SCHEMA_NAV_ITEM.to}
+							variant="secondary"
+							icon={<BYLINE_SCHEMA_NAV_ITEM.icon aria-hidden="true" />}
 						>
-							<option value="">No linked user</option>
-							{users.map((user) => (
-								<option key={user.id} value={user.id}>
-									{getUserLabel(user)}
-								</option>
-							))}
-						</select>
-					</div>
-					<Switch
-						label="Guest byline"
-						checked={form.isGuest}
-						onCheckedChange={(checked) =>
-							setForm((prev) => ({
-								...prev,
-								isGuest: checked,
-								userId: checked ? null : prev.userId,
-							}))
+							{t`Byline schema`}
+						</RouterLinkButton>
+					)}
+					<Button variant="primary" icon={<Plus aria-hidden="true" />} onClick={openCreate}>
+						{t`New byline`}
+					</Button>
+				</div>
+			</header>
+
+			<TableToolbar>
+				<TableToolbarSearch
+					size="base"
+					placeholder={t`Search bylines`}
+					aria-label={t`Search bylines`}
+					value={search}
+					onChange={(event) => setSearch(event.target.value)}
+				/>
+				<Select
+					size="base"
+					aria-label={t`Filter byline type`}
+					value={guestFilter}
+					onValueChange={(value) => setGuestFilter((value as "all" | "guest" | "linked") ?? "all")}
+					items={{
+						all: t`All bylines`,
+						guest: t`Guest only`,
+						linked: t`Non-guest`,
+					}}
+					className="w-full sm:w-44"
+				/>
+			</TableToolbar>
+
+			{items.length > 0 ? (
+				<DataTable>
+					<Table.Header>
+						<Table.Row>
+							<Table.Head>{t`Byline`}</Table.Head>
+							<Table.Head className="w-32" {...secondaryColumn}>
+								{t`Type`}
+							</Table.Head>
+							<Table.Head className="w-48" {...tertiaryColumn}>
+								{t`Website`}
+							</Table.Head>
+							<Table.Head className="w-0">
+								<span className="sr-only">{t`Actions`}</span>
+							</Table.Head>
+						</Table.Row>
+					</Table.Header>
+					<Table.Body>
+						{items.map((item) => (
+							<Table.Row key={item.id}>
+								<Table.Cell>
+									<div className="flex min-w-0 items-center gap-3">
+										<BylineMonogram name={item.displayName} />
+										<div className="min-w-0">
+											<RowTitleButton
+												dir="auto"
+												className="block"
+												aria-label={t`Edit ${item.displayName}`}
+												onClick={() => openEdit(item)}
+											>
+												{item.displayName}
+											</RowTitleButton>
+											<div className="text-xs text-kumo-subtle wrap-anywhere">
+												<bdi dir="ltr">/{item.slug}</bdi>
+											</div>
+											{item.bio && (
+												// A minmax(0, 1fr) track adds nothing to the cell's minimum width,
+												// so the truncated bio can't widen the column.
+												<div className="grid max-w-lg grid-cols-1">
+													<div
+														dir="auto"
+														className="w-fit max-w-full truncate text-sm text-kumo-subtle"
+													>
+														{item.bio}
+													</div>
+												</div>
+											)}
+											<RowMeta>
+												<BylineTypeBadge byline={item} />
+											</RowMeta>
+										</div>
+									</div>
+								</Table.Cell>
+								<Table.Cell {...secondaryColumn}>
+									<BylineTypeBadge byline={item} />
+								</Table.Cell>
+								<Table.Cell {...tertiaryColumn}>
+									{item.websiteUrl ? (
+										<bdi
+											dir="ltr"
+											className="block w-fit max-w-44 truncate text-sm text-kumo-subtle"
+											title={item.websiteUrl}
+										>
+											{item.websiteUrl}
+										</bdi>
+									) : (
+										<span className="text-kumo-subtle">—</span>
+									)}
+								</Table.Cell>
+								<Table.Cell className="text-end">
+									<RowActionsMenu label={t`Actions for ${item.displayName}`}>
+										<DropdownMenu.Item
+											icon={<Pencil className="size-4" aria-hidden="true" />}
+											onClick={() => openEdit(item)}
+										>
+											{t`Edit`}
+										</DropdownMenu.Item>
+										<DropdownMenu.Separator />
+										<DropdownMenu.Item
+											variant="danger"
+											icon={<Trash className="size-4" aria-hidden="true" />}
+											aria-label={t`Delete byline ${item.displayName}`}
+											onClick={() => setDeleteTarget(item)}
+										>
+											{t`Delete byline`}
+										</DropdownMenu.Item>
+									</RowActionsMenu>
+								</Table.Cell>
+							</Table.Row>
+						))}
+					</Table.Body>
+				</DataTable>
+			) : (
+				<LayerCard className="flex min-h-60 flex-col items-center justify-center gap-2 p-6 text-center">
+					<IdentificationCard
+						size={32}
+						className="text-kumo-subtle opacity-60"
+						aria-hidden="true"
+					/>
+					<h2 className="text-base font-medium">
+						{search || guestFilter !== "all" ? t`No matching bylines` : t`No bylines yet`}
+					</h2>
+					<p className="text-sm text-kumo-subtle">
+						{search || guestFilter !== "all"
+							? t`Try a different search or filter.`
+							: t`Create a profile for someone credited on your content.`}
+					</p>
+					<Button
+						variant="secondary"
+						size="sm"
+						className="mt-2"
+						onClick={
+							search || guestFilter !== "all"
+								? () => {
+										setSearch("");
+										setGuestFilter("all");
+									}
+								: openCreate
 						}
-					/>
+					>
+						{search || guestFilter !== "all" ? t`Clear filters` : t`New byline`}
+					</Button>
+				</LayerCard>
+			)}
 
-					<DialogError message={getMutationError(mutationError)} />
-
-					<div className="flex gap-2 pt-2">
-						<Button
-							onClick={() => {
-								if (selected) {
-									updateMutation.mutate();
-								} else {
-									createMutation.mutate();
-								}
-							}}
-							disabled={!form.displayName || !form.slug || isSaving}
-						>
-							{isSaving ? "Saving..." : selected ? "Save" : "Create"}
-						</Button>
-
-						{selected && (
-							<Button
-								variant="destructive"
-								onClick={() => setShowDeleteConfirm(true)}
-								disabled={deleteMutation.isPending}
-							>
-								Delete
-							</Button>
-						)}
-					</div>
+			{nextCursor && (
+				<div className="flex justify-center">
+					<Button
+						variant="secondary"
+						onClick={() =>
+							loadMoreMutation.mutate({
+								search: debouncedSearch,
+								guestFilter,
+								locale: activeLocale,
+								cursor: nextCursor,
+							})
+						}
+						disabled={loadMoreMutation.isPending}
+					>
+						{loadMoreMutation.isPending ? t`Loading...` : t`Load more`}
+					</Button>
 				</div>
-			</div>
+			)}
+
+			<BylineFormDialog
+				open={formOpen}
+				onOpenChange={(open) => {
+					if (!open && !deleteTarget) closeForm();
+				}}
+				bylineId={selectedId}
+				byline={selected}
+				onSubmit={saveByline}
+				onSaved={handleBylineSaved}
+				error={translateMutation.error}
+				onDelete={setDeleteTarget}
+				renderExtra={(byline) =>
+					isMultiLocale && i18n ? (
+						<div className="border-t border-kumo-line pt-5">
+							<TranslationsPanel
+								locales={i18n.locales}
+								defaultLocale={i18n.defaultLocale}
+								currentLocale={byline.locale}
+								translations={translationsData?.items ?? []}
+								onOpen={(summary) => {
+									void navigate({
+										to: "/bylines",
+										search: { locale: summary.locale },
+									});
+									setSelectedId(summary.id);
+								}}
+								onCreate={(locale) => translateMutation.mutate(locale)}
+								pendingLocale={pendingTranslationLocale}
+							/>
+						</div>
+					) : null
+				}
+			/>
 
 			<ConfirmDialog
-				open={showDeleteConfirm}
+				open={!!deleteTarget}
+				role="alertdialog"
 				onClose={() => {
-					setShowDeleteConfirm(false);
+					setDeleteTarget(null);
 					deleteMutation.reset();
 				}}
-				title="Delete Byline?"
-				description="This removes the byline profile. Content byline links are removed and lead pointers are cleared."
-				confirmLabel="Delete"
-				pendingLabel="Deleting..."
+				title={t`Delete ${deleteTarget?.displayName ?? t`byline`}?`}
+				description={t`This removes the byline profile. Content byline links are removed and lead pointers are cleared.`}
+				confirmLabel={t`Delete byline`}
+				pendingLabel={t`Deleting...`}
 				isPending={deleteMutation.isPending}
 				error={deleteMutation.error}
-				onConfirm={() => deleteMutation.mutate()}
+				onConfirm={() => deleteTarget && deleteMutation.mutate(deleteTarget.id)}
 			/>
 		</div>
 	);

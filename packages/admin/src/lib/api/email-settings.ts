@@ -2,7 +2,11 @@
  * Email settings API client functions
  */
 
-import { API_BASE, apiFetch, parseApiResponse } from "./client.js";
+import { i18n } from "@lingui/core";
+import { msg } from "@lingui/core/macro";
+
+import { apiPath } from "../../api-path.js";
+import { API_BASE_PATH, apiFetch, parseApiResponse } from "./client.js";
 
 // =============================================================================
 // Types
@@ -10,6 +14,18 @@ import { API_BASE, apiFetch, parseApiResponse } from "./client.js";
 
 export interface EmailProvider {
 	pluginId: string;
+}
+
+export interface SmtpConfigStatus {
+	configured: boolean;
+	source: "db" | "env" | null;
+	host?: string;
+	port?: number;
+	secure?: "starttls" | "tls";
+	user?: string;
+	fromName?: string;
+	fromEmail?: string;
+	replyTo?: string;
 }
 
 export interface EmailSettings {
@@ -20,6 +36,7 @@ export interface EmailSettings {
 		beforeSend: string[];
 		afterSend: string[];
 	};
+	smtp: SmtpConfigStatus;
 }
 
 // =============================================================================
@@ -27,15 +44,50 @@ export interface EmailSettings {
 // =============================================================================
 
 export async function fetchEmailSettings(): Promise<EmailSettings> {
-	const res = await apiFetch(`${API_BASE}/settings/email`);
-	return parseApiResponse<EmailSettings>(res, "Failed to fetch email settings");
+	const res = await apiFetch(apiPath`${API_BASE_PATH}/settings/email`);
+	return parseApiResponse<EmailSettings>(res, i18n._(msg`Failed to fetch email settings`));
 }
 
 export async function sendTestEmail(to: string): Promise<{ success: boolean; message: string }> {
-	const res = await apiFetch(`${API_BASE}/settings/email`, {
+	const res = await apiFetch(apiPath`${API_BASE_PATH}/settings/email`, {
 		method: "POST",
 		headers: { "Content-Type": "application/json" },
 		body: JSON.stringify({ to }),
 	});
-	return parseApiResponse<{ success: boolean; message: string }>(res, "Failed to send test email");
+	return parseApiResponse<{ success: boolean; message: string }>(
+		res,
+		i18n._(msg`Failed to send test email`),
+	);
+}
+
+export type EmailProviderChoice = "smtp" | "plugin";
+
+export interface SaveEmailSettingsInput {
+	provider: EmailProviderChoice;
+	/** Plugin ID when provider is "plugin" */
+	pluginId?: string;
+	smtp?: {
+		host: string;
+		port: number;
+		secure: "starttls" | "tls";
+		user: string;
+		pass?: string;
+		fromName?: string;
+		fromEmail?: string;
+		replyTo?: string;
+	};
+}
+
+export async function saveEmailSettings(
+	input: SaveEmailSettingsInput,
+): Promise<{ success: boolean; message: string }> {
+	const res = await apiFetch(apiPath`${API_BASE_PATH}/settings/email`, {
+		method: "PUT",
+		headers: { "Content-Type": "application/json" },
+		body: JSON.stringify(input),
+	});
+	return parseApiResponse<{ success: boolean; message: string }>(
+		res,
+		i18n._(msg`Failed to save email settings`),
+	);
 }

@@ -4,10 +4,12 @@
  * For development and testing. Stores files in a local directory.
  */
 
-import { createReadStream, existsSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { createReadStream, createWriteStream, existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 
 import mime from "mime/lite";
 
@@ -16,10 +18,12 @@ function isNodeError(error: unknown): error is NodeJS.ErrnoException {
 	return error instanceof Error && "code" in error;
 }
 
+import { resolveByteRange } from "./range.js";
 import type {
 	Storage,
 	LocalStorageConfig,
 	UploadResult,
+	DownloadOptions,
 	DownloadResult,
 	ListResult,
 	ListOptions,
@@ -70,6 +74,7 @@ export class LocalStorage implements Storage {
 		key: string;
 		body: Buffer | Uint8Array | ReadableStream<Uint8Array>;
 		contentType: string;
+		cacheControl?: string;
 	}): Promise<UploadResult> {
 		try {
 			const filePath = this.getFilePath(options.key);
@@ -78,36 +83,35 @@ export class LocalStorage implements Storage {
 			// Ensure directory exists
 			await fs.mkdir(dir, { recursive: true });
 
-			// Convert body to buffer
-			let buffer: Buffer;
-			if (options.body instanceof ReadableStream) {
-				const chunks: Uint8Array[] = [];
-				const reader = options.body.getReader();
-				while (true) {
-					const { done, value } = await reader.read();
-					if (done) break;
-					chunks.push(value);
+			// Stage beside the target so rename publishes complete bytes on the same filesystem.
+			const stagingDir = await fs.mkdtemp(path.join(dir, `.emdash-upload-${randomUUID()}-`));
+			const stagingPath = path.join(stagingDir, "body");
+			let size: number;
+			try {
+				if (options.body instanceof ReadableStream) {
+					const output = createWriteStream(stagingPath, { flags: "wx" });
+					await pipeline(options.body, output);
+					size = output.bytesWritten;
+				} else {
+					await fs.writeFile(stagingPath, options.body, { flag: "wx" });
+					size = options.body.byteLength;
 				}
-				buffer = Buffer.concat(chunks);
-			} else if (options.body instanceof Uint8Array) {
-				buffer = Buffer.from(options.body);
-			} else {
-				buffer = options.body;
+				await fs.rename(stagingPath, filePath);
+			} finally {
+				await fs.rm(stagingDir, { recursive: true, force: true });
 			}
-
-			await fs.writeFile(filePath, buffer);
 
 			return {
 				key: options.key,
 				url: this.getPublicUrl(options.key),
-				size: buffer.length,
+				size,
 			};
 		} catch (error) {
 			throw new EmDashStorageError(`Failed to upload file: ${options.key}`, "UPLOAD_FAILED", error);
 		}
 	}
 
-	async download(key: string): Promise<DownloadResult> {
+	async download(key: string, options: DownloadOptions = {}): Promise<DownloadResult> {
 		try {
 			const filePath = this.getFilePath(key);
 
@@ -116,12 +120,16 @@ export class LocalStorage implements Storage {
 			}
 
 			const stat = await fs.stat(filePath);
-			const nodeStream = createReadStream(filePath);
+			const range = options.range && resolveByteRange(options.range, stat.size);
+			const nodeStream = createReadStream(
+				filePath,
+				range ? { start: range.offset, end: range.offset + range.length - 1 } : undefined,
+			);
 
 			// Convert Node.js stream to web ReadableStream
 			// Readable.toWeb returns ReadableStream (which is ReadableStream<unknown>),
 			// but Node ReadStreams produce Buffer/Uint8Array chunks
-			// eslint-disable-next-line typescript-eslint(no-unsafe-type-assertion) -- Readable.toWeb returns ReadableStream<unknown>; Node ReadStreams produce Uint8Array chunks
+			// eslint-disable-next-line typescript/no-unsafe-type-assertion -- Readable.toWeb returns ReadableStream<unknown>; Node ReadStreams produce Uint8Array chunks
 			const webStream: ReadableStream<Uint8Array> = Readable.toWeb(
 				nodeStream,
 			) as ReadableStream<Uint8Array>;
@@ -134,6 +142,8 @@ export class LocalStorage implements Storage {
 				body: webStream,
 				contentType,
 				size: stat.size,
+				lastModified: stat.mtime,
+				...(range && { range }),
 			};
 		} catch (error) {
 			if (error instanceof EmDashStorageError) throw error;
@@ -227,6 +237,7 @@ export class LocalStorage implements Storage {
 	}
 
 	getPublicUrl(key: string): string {
+		// oxlint-disable-next-line emdash/no-raw-url-path -- stored URLs and readers expect the key as stored
 		return `${this.baseUrl}/${key}`;
 	}
 }

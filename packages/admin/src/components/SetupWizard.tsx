@@ -5,20 +5,25 @@
  * It's a standalone page for initial site configuration.
  *
  * Steps:
- * 1. Site Configuration (title, tagline, sample content)
- * 2. Admin Account (email, name)
- * 3. Passkey Registration
+ * 1. Site Configuration (title, tagline, how to start: sample content, empty, or import)
+ * 2. Create admin account — user picks any available auth method:
+ *    - Passkey (always available)
+ *    - Any configured auth provider (AT Protocol, GitHub, Google, etc.)
  */
 
-import { Button, Checkbox, Input, Loader } from "@cloudflare/kumo";
+import { Button, Input, Loader, Meter, Radio } from "@cloudflare/kumo";
 import { plural } from "@lingui/core/macro";
 import { useLingui } from "@lingui/react/macro";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import * as React from "react";
 
+import { apiPath } from "../api-path.js";
+import { useAdminBranding } from "../lib/admin-branding-context.js";
 import { apiFetch, parseApiResponse } from "../lib/api/client";
+import { useAuthProviderList, type AuthProviderModule } from "../lib/auth-provider-context";
+import { navigateTo } from "../lib/navigation.js";
 import { PasskeyRegistration } from "./auth/PasskeyRegistration";
-import { LogoLockup } from "./Logo.js";
+import { BrandLogo } from "./Logo.js";
 
 // ============================================================================
 // Types
@@ -32,6 +37,8 @@ interface SetupStatusResponse {
 		description: string;
 		collections: number;
 		hasContent: boolean;
+		title?: string;
+		tagline?: string;
 	};
 	/** Auth mode - "cloudflare-access" or "passkey" */
 	authMode?: "cloudflare-access" | "passkey";
@@ -48,6 +55,9 @@ interface SetupSiteResponse {
 	error?: string;
 	/** In Access mode, setup is complete after site config */
 	setupComplete?: boolean;
+	/** False while sample content remains; post again to continue */
+	seedComplete?: boolean;
+	seedProgress?: SeedProgress;
 	result?: {
 		collections: { created: number; skipped: number };
 		fields: { created: number; skipped: number };
@@ -57,6 +67,11 @@ interface SetupSiteResponse {
 		settings: { applied: number };
 		content: { created: number; skipped: number };
 	};
+}
+
+interface SeedProgress {
+	done: number;
+	total: number;
 }
 
 interface SetupAdminRequest {
@@ -72,33 +87,15 @@ interface SetupAdminResponse {
 
 type WizardStep = "site" | "admin" | "passkey";
 
-// ============================================================================
-// API Functions
-// ============================================================================
+type StartWith = "sample" | "empty" | "import";
 
-async function fetchSetupStatus(): Promise<SetupStatusResponse> {
-	const response = await apiFetch("/_emdash/api/setup/status");
-	return parseApiResponse<SetupStatusResponse>(response, "Failed to fetch setup status");
-}
+const ADMIN_HOME_URL = "/_emdash/admin";
+const START_IMPORT_URL = "/_emdash/admin/settings/transfer?start=import";
+const SETUP_ADMIN_PATH = apiPath`/_emdash/api/setup/admin`;
+const SETUP_ADMIN_VERIFY_PATH = apiPath`/_emdash/api/setup/admin/verify`;
 
-async function executeSiteSetup(data: SetupSiteRequest): Promise<SetupSiteResponse> {
-	const response = await apiFetch("/_emdash/api/setup", {
-		method: "POST",
-		headers: { "Content-Type": "application/json" },
-		body: JSON.stringify(data),
-	});
-
-	return parseApiResponse<SetupSiteResponse>(response, "Setup failed");
-}
-
-async function executeAdminSetup(data: SetupAdminRequest): Promise<SetupAdminResponse> {
-	const response = await apiFetch("/_emdash/api/setup/admin", {
-		method: "POST",
-		headers: { "Content-Type": "application/json" },
-		body: JSON.stringify(data),
-	});
-
-	return parseApiResponse<SetupAdminResponse>(response, "Failed to create admin");
+function completionUrl(startWith: StartWith): string {
+	return startWith === "import" ? START_IMPORT_URL : ADMIN_HOME_URL;
 }
 
 // ============================================================================
@@ -107,16 +104,19 @@ async function executeAdminSetup(data: SetupAdminRequest): Promise<SetupAdminRes
 
 interface SiteStepProps {
 	seedInfo?: SetupStatusResponse["seedInfo"];
-	onNext: (data: SetupSiteRequest) => void;
+	onNext: (data: SetupSiteRequest, startWith: StartWith) => void;
 	isLoading: boolean;
 	error?: string;
+	seedProgress?: SeedProgress;
 }
 
-function SiteStep({ seedInfo, onNext, isLoading, error }: SiteStepProps) {
-	const { t } = useLingui();
-	const [title, setTitle] = React.useState("");
-	const [tagline, setTagline] = React.useState("");
-	const [includeContent, setIncludeContent] = React.useState(true);
+function SiteStep({ seedInfo, onNext, isLoading, error, seedProgress }: SiteStepProps) {
+	const { t, i18n } = useLingui();
+	const [title, setTitle] = React.useState(seedInfo?.title ?? "");
+	const [tagline, setTagline] = React.useState(seedInfo?.tagline ?? "");
+	const [startWith, setStartWith] = React.useState<StartWith>(
+		seedInfo?.hasContent ? "sample" : "empty",
+	);
 	const [errors, setErrors] = React.useState<Record<string, string>>({});
 
 	const validate = (): boolean => {
@@ -131,7 +131,7 @@ function SiteStep({ seedInfo, onNext, isLoading, error }: SiteStepProps) {
 	const handleSubmit = (e: React.FormEvent) => {
 		e.preventDefault();
 		if (!validate()) return;
-		onNext({ title, tagline, includeContent });
+		onNext({ title, tagline, includeContent: startWith === "sample" }, startWith);
 	};
 
 	return (
@@ -158,22 +158,64 @@ function SiteStep({ seedInfo, onNext, isLoading, error }: SiteStepProps) {
 				/>
 			</div>
 
-			{seedInfo?.hasContent && (
-				<Checkbox
-					label={t`Include sample content (recommended for new sites)`}
-					checked={includeContent}
-					onCheckedChange={(checked) => setIncludeContent(checked)}
-					disabled={isLoading}
+			<Radio.Group
+				legend={t`How do you want to start?`}
+				appearance="card"
+				value={startWith}
+				onValueChange={(value: StartWith) => setStartWith(value)}
+				disabled={isLoading}
+			>
+				{seedInfo?.hasContent && (
+					<Radio.Item
+						value="sample"
+						label={t`Sample content`}
+						description={t`Start with the template’s example posts and pages. Recommended for new sites.`}
+					/>
+				)}
+				<Radio.Item
+					value="empty"
+					label={t`Empty site`}
+					description={t`Start with the template’s content types and no content.`}
 				/>
-			)}
+				<Radio.Item
+					value="import"
+					label={t`Import an existing EmDash site`}
+					description={t`Once setup is done, upload a .emdash package exported from another EmDash site.`}
+				/>
+			</Radio.Group>
 
 			{error && (
-				<div className="rounded-lg bg-kumo-danger/10 p-4 text-sm text-kumo-danger">{error}</div>
+				<div className="rounded-lg bg-kumo-danger/10 p-4 text-sm text-kumo-danger">
+					<p>{error}</p>
+					{seedProgress && seedProgress.done > 0 && (
+						<p className="mt-2">
+							{t`The sample content added so far is kept. Continue to add the rest.`}
+						</p>
+					)}
+				</div>
 			)}
 
-			<Button type="submit" className="w-full justify-center" loading={isLoading} variant="primary">
-				{isLoading ? <>{t`Setting up...`}</> : t`Continue →`}
-			</Button>
+			<div>
+				<Button
+					type="submit"
+					className="w-full justify-center"
+					loading={isLoading}
+					variant="primary"
+				>
+					{isLoading ? <>{t`Setting up...`}</> : t`Continue →`}
+				</Button>
+				<div role="status" aria-live="polite">
+					{seedProgress && seedProgress.total > 0 && (
+						<Meter
+							className="mt-6"
+							label={t`Sample content`}
+							value={seedProgress.done}
+							max={seedProgress.total}
+							customValue={t`${i18n.number(seedProgress.done)} of ${i18n.number(seedProgress.total)} items`}
+						/>
+					)}
+				</div>
+			</div>
 
 			{seedInfo && (
 				<p className="text-xs text-kumo-subtle text-center">
@@ -219,6 +261,7 @@ function AdminStep({ onNext, onBack, isLoading, error }: AdminStepProps) {
 		<form onSubmit={handleSubmit} className="space-y-6">
 			<div className="space-y-4">
 				<Input
+					dir="ltr"
 					label={t`Your Email`}
 					type="email"
 					value={email}
@@ -262,53 +305,91 @@ function AdminStep({ onNext, onBack, isLoading, error }: AdminStepProps) {
 	);
 }
 
-interface PasskeyStepProps {
+interface AuthMethodStepProps {
 	adminData: SetupAdminRequest;
+	providers: AuthProviderModule[];
+	startWith: StartWith;
 	onBack: () => void;
 }
 
-function handlePasskeySuccess() {
-	// Redirect to admin dashboard after successful registration
-	window.location.href = "/_emdash/admin";
-}
-
-function PasskeyStep({ adminData, onBack }: PasskeyStepProps) {
+function AuthMethodStep({ adminData, providers, startWith, onBack }: AuthMethodStepProps) {
 	const { t } = useLingui();
+	const handleSetupSuccess = () => navigateTo(completionUrl(startWith));
+	const [activeProvider, setActiveProvider] = React.useState<string | null>(null);
+	const [passkeyComplete, setPasskeyComplete] = React.useState(false);
+
+	const buttonProviders = providers.filter((p) => p.LoginButton);
+	const hasProviders = buttonProviders.length > 0;
+
+	// Show provider form (full card replacement)
+	if (activeProvider) {
+		const provider = providers.find((p) => p.id === activeProvider);
+		if (provider && (provider.SetupStep || provider.LoginForm)) {
+			return (
+				<div className="space-y-4">
+					<div className="text-center mb-2">
+						<h3 className="text-lg font-medium">{t`Sign in with ${provider.label}`}</h3>
+					</div>
+					{provider.SetupStep ? (
+						<provider.SetupStep onComplete={handleSetupSuccess} />
+					) : provider.LoginForm ? (
+						<provider.LoginForm />
+					) : null}
+					<Button
+						type="button"
+						variant="ghost"
+						className="w-full justify-center"
+						onClick={() => setActiveProvider(null)}
+					>
+						{t`← Back`}
+					</Button>
+				</div>
+			);
+		}
+	}
+
 	return (
 		<div className="space-y-6">
-			<div className="text-center">
-				<div className="inline-flex items-center justify-center w-16 h-16 rounded-full bg-kumo-brand/10 mb-4">
-					<svg
-						className="w-8 h-8 text-kumo-brand"
-						fill="none"
-						stroke="currentColor"
-						viewBox="0 0 24 24"
-					>
-						<path
-							strokeLinecap="round"
-							strokeLinejoin="round"
-							strokeWidth={2}
-							d="M12 11c0 3.517-1.009 6.799-2.753 9.571m-3.44-2.04l.054-.09A13.916 13.916 0 008 11a4 4 0 118 0c0 1.017-.07 2.019-.203 3m-2.118 6.844A21.88 21.88 0 0015.171 17m3.839 1.132c.645-2.266.99-4.659.99-7.132A8 8 0 008 4.07M3 15.364c.64-1.319 1-2.8 1-4.364 0-1.457.39-2.823 1.07-4"
-						/>
-					</svg>
-				</div>
-				<h3 className="text-lg font-medium">{t`Set up your passkey`}</h3>
-				<p className="text-sm text-kumo-subtle mt-1">
-					{t`Passkeys are more secure than passwords. You'll use your device's biometrics, PIN, or security key to sign in.`}
-				</p>
-			</div>
-
 			<PasskeyRegistration
-				optionsEndpoint="/_emdash/api/setup/admin"
-				verifyEndpoint="/_emdash/api/setup/admin/verify"
-				onSuccess={handlePasskeySuccess}
-				buttonText={t`Create Passkey`}
+				optionsEndpoint={SETUP_ADMIN_PATH}
+				verifyEndpoint={SETUP_ADMIN_VERIFY_PATH}
+				onSuccess={handleSetupSuccess}
 				additionalData={{ ...adminData }}
+				showEducation
+				showSuccessStep
+				successButtonText={startWith === "import" ? t`Continue to import` : t`Open the dashboard`}
+				onSuccessReady={() => setPasskeyComplete(true)}
+				onBack={onBack}
 			/>
 
-			<Button type="button" variant="ghost" onClick={onBack} className="w-full">
-				{t`← Back`}
-			</Button>
+			{/* Auth provider options */}
+			{!passkeyComplete && hasProviders && (
+				<>
+					<div className="relative">
+						<div className="absolute inset-0 flex items-center">
+							<span className="w-full border-t" />
+						</div>
+						<div className="relative flex justify-center text-xs uppercase">
+							<span className="bg-kumo-base px-2 text-kumo-subtle">{t`Or continue with`}</span>
+						</div>
+					</div>
+
+					<div
+						className={`grid gap-3 ${buttonProviders.length === 1 ? "grid-cols-1" : "grid-cols-2"}`}
+					>
+						{buttonProviders.map((provider) => {
+							const Btn = provider.LoginButton!;
+							const hasForm = !!provider.LoginForm || !!provider.SetupStep;
+							const selectProvider = () => setActiveProvider(provider.id);
+							return (
+								<div key={provider.id} onClick={hasForm ? selectProvider : undefined}>
+									<Btn />
+								</div>
+							);
+						})}
+					</div>
+				</>
+			)}
 		</div>
 	);
 }
@@ -330,7 +411,7 @@ function StepIndicator({ currentStep, useAccessAuth }: StepIndicatorProps) {
 		: ([
 				{ key: "site", label: t`Site` },
 				{ key: "admin", label: t`Account` },
-				{ key: "passkey", label: t`Passkey` },
+				{ key: "passkey", label: t`Sign In` },
 			] as const);
 
 	const currentIndex = steps.findIndex((s) => s.key === currentStep);
@@ -389,10 +470,30 @@ function StepIndicator({ currentStep, useAccessAuth }: StepIndicatorProps) {
 // ============================================================================
 
 export function SetupWizard() {
+	const { t } = useLingui();
+	const { logo: brandLogo, siteName: brandSiteName } = useAdminBranding();
 	const [currentStep, setCurrentStep] = React.useState<WizardStep>("site");
-	const [_siteData, setSiteData] = React.useState<SetupSiteRequest | null>(null);
+	const [startWith, setStartWith] = React.useState<StartWith>("sample");
 	const [adminData, setAdminData] = React.useState<SetupAdminRequest | null>(null);
 	const [error, setError] = React.useState<string | undefined>();
+	const [seedProgress, setSeedProgress] = React.useState<SeedProgress | undefined>();
+	const [urlError, setUrlError] = React.useState<string | null>(null);
+
+	// Auth provider components from virtual module (via context)
+	const authProviderList = useAuthProviderList();
+
+	// Check for error in URL (from OAuth/provider redirect)
+	React.useEffect(() => {
+		const params = new URLSearchParams(window.location.search);
+		const errorParam = params.get("error");
+		const message = params.get("message");
+
+		if (errorParam) {
+			setUrlError(message || `Authentication error: ${errorParam}`);
+			// Clean up URL
+			window.history.replaceState({}, "", window.location.pathname);
+		}
+	}, []);
 
 	// Check setup status
 	const {
@@ -401,7 +502,10 @@ export function SetupWizard() {
 		error: statusError,
 	} = useQuery({
 		queryKey: ["setup", "status"],
-		queryFn: fetchSetupStatus,
+		queryFn: async () => {
+			const response = await apiFetch(apiPath`/_emdash/api/setup/status`);
+			return parseApiResponse<SetupStatusResponse>(response, t`Failed to fetch setup status`);
+		},
 		retry: false,
 	});
 
@@ -410,15 +514,34 @@ export function SetupWizard() {
 
 	// Site setup mutation
 	const siteMutation = useMutation({
-		mutationFn: executeSiteSetup,
-		onSuccess: (data) => {
+		mutationFn: async ({ data }: { data: SetupSiteRequest; startWith: StartWith }) => {
+			// A seed too large for one request is applied over several, each
+			// continuing after the items the previous ones wrote.
+			let lastDone = -1;
+			for (;;) {
+				const response = await apiFetch(apiPath`/_emdash/api/setup`, {
+					method: "POST",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify(data),
+				});
+				const result = await parseApiResponse<SetupSiteResponse>(response, t`Setup failed`);
+				if (result.seedComplete !== false) return result;
+				if (!result.seedProgress || result.seedProgress.done <= lastDone) {
+					throw new Error(t`Setup failed`);
+				}
+				lastDone = result.seedProgress.done;
+				setSeedProgress(result.seedProgress);
+			}
+		},
+		onSuccess: (data, variables) => {
 			setError(undefined);
-			// In Access mode, setup is complete - redirect to admin
+			setSeedProgress(undefined);
+			// In Access mode, setup is complete after the site step
 			if (data.setupComplete) {
-				window.location.href = "/_emdash/admin";
+				navigateTo(completionUrl(variables.startWith));
 				return;
 			}
-			// Otherwise continue to admin account creation
+			// Continue to admin account creation
 			setCurrentStep("admin");
 		},
 		onError: (err: Error) => {
@@ -428,7 +551,14 @@ export function SetupWizard() {
 
 	// Admin setup mutation
 	const adminMutation = useMutation({
-		mutationFn: executeAdminSetup,
+		mutationFn: async (data: SetupAdminRequest) => {
+			const response = await apiFetch(SETUP_ADMIN_PATH, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify(data),
+			});
+			return parseApiResponse<SetupAdminResponse>(response, t`Failed to create admin`);
+		},
 		onSuccess: () => {
 			setError(undefined);
 			setCurrentStep("passkey");
@@ -439,9 +569,9 @@ export function SetupWizard() {
 	});
 
 	// Handle site step completion
-	const handleSiteNext = (data: SetupSiteRequest) => {
-		setSiteData(data);
-		siteMutation.mutate(data);
+	const handleSiteNext = (data: SetupSiteRequest, choice: StartWith) => {
+		setStartWith(choice);
+		siteMutation.mutate({ data, startWith: choice });
 	};
 
 	// Handle admin step completion
@@ -455,8 +585,6 @@ export function SetupWizard() {
 		window.location.href = "/_emdash/admin";
 		return null;
 	}
-
-	const { t } = useLingui();
 
 	// Loading state
 	if (statusLoading) {
@@ -489,7 +617,7 @@ export function SetupWizard() {
 			<div className="w-full max-w-lg">
 				{/* Header */}
 				<div className="text-center mb-6">
-					<LogoLockup className="h-10 mx-auto mb-2" />
+					<BrandLogo logoUrl={brandLogo} siteName={brandSiteName} className="h-10 mx-auto mb-2" />
 					<h1 className="text-2xl font-semibold text-kumo-default">
 						{currentStep === "site" && t`Set up your site`}
 						{currentStep === "admin" && t`Create your account`}
@@ -499,6 +627,13 @@ export function SetupWizard() {
 						<p className="text-sm text-kumo-subtle mt-2">{t`You're signed in via Cloudflare Access`}</p>
 					)}
 				</div>
+
+				{/* Error from URL (provider failure) */}
+				{urlError && (
+					<div className="mb-6 rounded-lg bg-kumo-danger/10 border border-kumo-danger/20 p-4 text-sm text-kumo-danger">
+						{urlError}
+					</div>
+				)}
 
 				{/* Progress */}
 				<StepIndicator currentStep={currentStep} useAccessAuth={useAccessAuth} />
@@ -511,6 +646,7 @@ export function SetupWizard() {
 							onNext={handleSiteNext}
 							isLoading={siteMutation.isPending}
 							error={error}
+							seedProgress={seedProgress}
 						/>
 					)}
 
@@ -527,8 +663,10 @@ export function SetupWizard() {
 					)}
 
 					{currentStep === "passkey" && adminData && (
-						<PasskeyStep
+						<AuthMethodStep
 							adminData={adminData}
+							providers={authProviderList}
+							startWith={startWith}
 							onBack={() => {
 								setError(undefined);
 								setCurrentStep("admin");

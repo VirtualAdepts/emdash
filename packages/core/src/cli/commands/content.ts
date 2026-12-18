@@ -9,6 +9,7 @@ import { readFile } from "node:fs/promises";
 import { defineCommand } from "citty";
 import { consola } from "consola";
 
+import { convertDataForRead } from "../../client/portable-text.js";
 import { connectionArgs, createClientFromArgs } from "../client-factory.js";
 import { configureOutputMode, output } from "../output.js";
 
@@ -137,6 +138,7 @@ const getCommand = defineCommand({
 			const item = await client.get(args.collection, args.id, {
 				raw: args.raw,
 				locale: args.locale,
+				published: args.published,
 			});
 
 			// If a draft exists, overlay draft data unless --published
@@ -144,6 +146,13 @@ const getCommand = defineCommand({
 				const comparison = await client.compare(args.collection, args.id);
 				if (comparison.hasChanges && comparison.draft) {
 					item.data = comparison.draft;
+					// The comparison endpoint returns raw PT data. Apply the same
+					// PT-to-markdown conversion that `client.get` does, unless --raw.
+					if (!args.raw && item.data) {
+						const col = await client.collection(args.collection);
+						const fields = col.fields.map((f) => ({ slug: f.slug, type: f.type }));
+						item.data = convertDataForRead(item.data, fields, false);
+					}
 				}
 			}
 
@@ -225,9 +234,14 @@ const updateCommand = defineCommand({
 			description: "Revision token from get (prevents overwriting unseen changes)",
 			required: true,
 		},
+		locale: { type: "string", description: "Locale for slug resolution" },
 		draft: {
 			type: "boolean",
 			description: "Keep as draft instead of auto-publishing",
+		},
+		"override-lock": {
+			type: "boolean",
+			description: "Write even though another editor holds this entry's edit lock",
 		},
 		...connectionArgs,
 	},
@@ -239,17 +253,21 @@ const updateCommand = defineCommand({
 			const updated = await client.update(args.collection, args.id, {
 				data,
 				_rev: args.rev,
+				locale: args.locale,
+				overrideLock: args["override-lock"],
 			});
 
 			// Auto-publish unless --draft is set.
 			// Only publish if the update created a draft revision (i.e. the
 			// collection supports revisions and data went to a draft).
 			if (!args.draft && updated.draftRevisionId) {
-				await client.publish(args.collection, args.id);
+				await client.publish(args.collection, updated.id, {
+					overrideLock: args["override-lock"],
+				});
 			}
 
 			// Re-fetch to return the current state
-			const item = await client.get(args.collection, args.id);
+			const item = await client.get(args.collection, updated.id);
 			output(item, args);
 		} catch (error) {
 			consola.error(error instanceof Error ? error.message : "Unknown error");
@@ -271,13 +289,22 @@ const deleteCommand = defineCommand({
 			description: "Content item ID or slug",
 			required: true,
 		},
+		locale: { type: "string", description: "Locale for slug resolution" },
+		"override-lock": {
+			type: "boolean",
+			description: "Write even though another editor holds this entry's edit lock",
+		},
 		...connectionArgs,
 	},
 	async run({ args }) {
 		configureOutputMode(args);
 		try {
 			const client = createClientFromArgs(args);
-			await client.delete(args.collection, args.id);
+			await client.delete(args.collection, args.id, {
+				overrideLock: args["override-lock"],
+				locale: args.locale,
+			});
+			output({ success: true }, args);
 			consola.success(`Deleted ${args.collection}/${args.id}`);
 		} catch (error) {
 			consola.error(error instanceof Error ? error.message : "Unknown error");
@@ -299,13 +326,22 @@ const publishCommand = defineCommand({
 			description: "Content item ID or slug",
 			required: true,
 		},
+		locale: { type: "string", description: "Locale for slug resolution" },
+		"override-lock": {
+			type: "boolean",
+			description: "Write even though another editor holds this entry's edit lock",
+		},
 		...connectionArgs,
 	},
 	async run({ args }) {
 		configureOutputMode(args);
 		try {
 			const client = createClientFromArgs(args);
-			await client.publish(args.collection, args.id);
+			await client.publish(args.collection, args.id, {
+				overrideLock: args["override-lock"],
+				locale: args.locale,
+			});
+			output({ success: true }, args);
 			consola.success(`Published ${args.collection}/${args.id}`);
 		} catch (error) {
 			consola.error(error instanceof Error ? error.message : "Unknown error");
@@ -327,13 +363,22 @@ const unpublishCommand = defineCommand({
 			description: "Content item ID or slug",
 			required: true,
 		},
+		locale: { type: "string", description: "Locale for slug resolution" },
+		"override-lock": {
+			type: "boolean",
+			description: "Write even though another editor holds this entry's edit lock",
+		},
 		...connectionArgs,
 	},
 	async run({ args }) {
 		configureOutputMode(args);
 		try {
 			const client = createClientFromArgs(args);
-			await client.unpublish(args.collection, args.id);
+			await client.unpublish(args.collection, args.id, {
+				overrideLock: args["override-lock"],
+				locale: args.locale,
+			});
+			output({ success: true }, args);
 			consola.success(`Unpublished ${args.collection}/${args.id}`);
 		} catch (error) {
 			consola.error(error instanceof Error ? error.message : "Unknown error");
@@ -357,8 +402,13 @@ const scheduleCommand = defineCommand({
 		},
 		at: {
 			type: "string",
-			description: "ISO 8601 datetime to publish at",
+			description: "ISO 8601 datetime with Z or an explicit UTC offset to publish at",
 			required: true,
+		},
+		locale: { type: "string", description: "Locale for slug resolution" },
+		"override-lock": {
+			type: "boolean",
+			description: "Write even though another editor holds this entry's edit lock",
 		},
 		...connectionArgs,
 	},
@@ -366,7 +416,12 @@ const scheduleCommand = defineCommand({
 		configureOutputMode(args);
 		try {
 			const client = createClientFromArgs(args);
-			await client.schedule(args.collection, args.id, { at: args.at });
+			await client.schedule(args.collection, args.id, {
+				at: args.at,
+				overrideLock: args["override-lock"],
+				locale: args.locale,
+			});
+			output({ success: true }, args);
 			consola.success(`Scheduled ${args.collection}/${args.id} for ${args.at}`);
 		} catch (error) {
 			consola.error(error instanceof Error ? error.message : "Unknown error");
@@ -388,13 +443,15 @@ const restoreCommand = defineCommand({
 			description: "Content item ID or slug",
 			required: true,
 		},
+		locale: { type: "string", description: "Locale for slug resolution" },
 		...connectionArgs,
 	},
 	async run({ args }) {
 		configureOutputMode(args);
 		try {
 			const client = createClientFromArgs(args);
-			await client.restore(args.collection, args.id);
+			await client.restore(args.collection, args.id, { locale: args.locale });
+			output({ success: true }, args);
 			consola.success(`Restored ${args.collection}/${args.id}`);
 		} catch (error) {
 			consola.error(error instanceof Error ? error.message : "Unknown error");

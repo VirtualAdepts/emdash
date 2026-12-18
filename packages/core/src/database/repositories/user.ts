@@ -1,6 +1,8 @@
-import type { Kysely, Selectable, Updateable } from "kysely";
+import type { Insertable, Kysely, Selectable, Updateable } from "kysely";
 import { ulid } from "ulidx";
 
+import { chunks, SQL_BATCH_SIZE } from "../../utils/chunks.js";
+import { jsonObjectRemoveKeyExpr, jsonObjectSetKeyExpr } from "../dialect-helpers.js";
 import type { Database, UserTable } from "../types.js";
 import { encodeCursor, decodeCursor, type FindManyResult } from "./types.js";
 
@@ -41,6 +43,17 @@ export interface UpdateUserInput {
 	data?: Record<string, unknown>;
 }
 
+export type UserDataValue =
+	| string
+	| number
+	| boolean
+	| null
+	| readonly UserDataValue[]
+	| { readonly [key: string]: UserDataValue };
+
+/** Top-level `users.data` keys that core writes one at a time. */
+export type UserDataKey = "welcomeDismissed" | "adminLayout" | "firstAdminClaim";
+
 /**
  * User repository for CRUD operations
  */
@@ -53,7 +66,7 @@ export class UserRepository {
 	async create(input: CreateUserInput): Promise<User> {
 		const id = ulid();
 
-		const row: Omit<UserTable, "created_at" | "updated_at" | "disabled"> = {
+		const row: Insertable<UserTable> = {
 			id,
 			email: input.email.toLowerCase(),
 			name: input.name ?? null,
@@ -83,6 +96,23 @@ export class UserRepository {
 			.executeTakeFirst();
 
 		return row ? this.rowToUser(row) : null;
+	}
+
+	/**
+	 * Batch-resolve users by ID. Returns only the users that exist; missing
+	 * IDs are silently dropped. Chunked at `SQL_BATCH_SIZE` to stay within
+	 * D1's bind-parameter limit.
+	 */
+	async findByIds(ids: string[]): Promise<User[]> {
+		const unique = [...new Set(ids)].filter((id) => id.length > 0);
+		if (unique.length === 0) return [];
+
+		const out: User[] = [];
+		for (const batch of chunks(unique, SQL_BATCH_SIZE)) {
+			const rows = await this.db.selectFrom("users").selectAll().where("id", "in", batch).execute();
+			for (const row of rows) out.push(this.rowToUser(row));
+		}
+		return out;
 	}
 
 	/**
@@ -123,14 +153,12 @@ export class UserRepository {
 
 		if (options.cursor) {
 			const decoded = decodeCursor(options.cursor);
-			if (decoded) {
-				query = query.where((eb) =>
-					eb.or([
-						eb("created_at", "<", decoded.orderValue),
-						eb.and([eb("created_at", "=", decoded.orderValue), eb("id", "<", decoded.id)]),
-					]),
-				);
-			}
+			query = query.where((eb) =>
+				eb.or([
+					eb("created_at", "<", decoded.orderValue),
+					eb.and([eb("created_at", "=", decoded.orderValue), eb("id", "<", decoded.id)]),
+				]),
+			);
 		}
 
 		const rows = await query.execute();
@@ -163,6 +191,28 @@ export class UserRepository {
 		}
 
 		return this.findById(id);
+	}
+
+	/**
+	 * Set one top-level `users.data` key in a single UPDATE, merging into the
+	 * stored column rather than a caller's copy, so other keys survive a stale
+	 * or data-less `locals.user`. Does not bump `updated_at`, like `update`.
+	 */
+	async setDataKey(id: string, key: UserDataKey, value: UserDataValue): Promise<void> {
+		await this.db
+			.updateTable("users")
+			.set({ data: jsonObjectSetKeyExpr(this.db, "data", key, JSON.stringify(value)) })
+			.where("id", "=", id)
+			.execute();
+	}
+
+	/** Remove one top-level `users.data` key in a single UPDATE. */
+	async removeDataKey(id: string, key: UserDataKey): Promise<void> {
+		await this.db
+			.updateTable("users")
+			.set({ data: jsonObjectRemoveKeyExpr(this.db, "data", key) })
+			.where("id", "=", id)
+			.execute();
 	}
 
 	/**
