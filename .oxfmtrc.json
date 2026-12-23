@@ -1,6 +1,6 @@
 {
 	"useTabs": true,
-	"experimentalSortImports": {},
+	"sortImports": {},
 	"ignorePatterns": [
 		"**/dist/**",
 		"**/node_modules/**",
